@@ -20652,7 +20652,9 @@ def start_release_automation(max_jobs: int = 0) -> dict[str, Any]:
             ROOT,
             (datetime.now() + timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S"),
         )
-        backlog = build_release_automation_backlog(include_prepared=True)
+        # The backlog build is NOT run on worker start (it only runs from its own endpoint, and inserts blocked jobs):
+        # a start must never create jobs.
+        backlog = {"ok": True, "skipped": True, "message": "Backlog build is not run on worker start."}
         preflight = release_automation_preflight()
         if not preflight.get("ready"):
             return {

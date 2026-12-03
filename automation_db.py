@@ -2664,8 +2664,12 @@ def release_job_key(abbr: str, chapter: int, stage: str, scheduled_for: str) -> 
     return f"{normalized_abbr}-{int(chapter)}-{normalized_stage}-{str(scheduled_for or '').strip()}"
 
 
-def enqueue_release_jobs(root: Path, jobs: list[dict[str, Any]]) -> dict[str, int]:
+def enqueue_release_jobs(root: Path, jobs: list[dict[str, Any]], *, status: str = "pending") -> dict[str, int]:
+    """Insert missing release jobs (strictly one per chapter+stage). ``status`` is the status new rows are created with."""
     init_db(root)
+    status = str(status or "pending").strip().lower()
+    if status not in RELEASE_JOB_STATUSES:
+        raise ValueError(f"Unsupported release job status: {status}")
     inserted = 0
     existing = 0
     now = utc_now_text()
@@ -2698,7 +2702,7 @@ def enqueue_release_jobs(root: Path, jobs: list[dict[str, Any]]) -> dict[str, in
                     """,
                     (
                         job_id, key, str(raw.get("releasePlanId") or ""), abbr, chapter, stage,
-                        scheduled_for, "pending", 0, max(1, int(raw.get("maxAttempts") or 3)), now,
+                        scheduled_for, status, 0, max(1, int(raw.get("maxAttempts") or 3)), now,
                         dumps_json(payload), now, now,
                     ),
                 )

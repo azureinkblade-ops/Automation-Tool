@@ -295,7 +295,8 @@ def build_release_automation_backlog(*, include_prepared: bool = False, collabor
             "assignmentKey": str(target.get("key") or ""),
             "releasePlanId": str(assignment.get("releasePlanId") or ""),
         })
-    queued = automation_db.enqueue_release_jobs(ROOT, jobs)
+    # New backlog jobs are inserted BLOCKED: nothing becomes claimable without an explicit unblock.
+    queued = automation_db.enqueue_release_jobs(ROOT, jobs, status="blocked")
     return {
         "ok": True,
         "targets": len(targets),
