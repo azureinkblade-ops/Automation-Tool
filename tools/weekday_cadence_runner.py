@@ -215,6 +215,14 @@ def apply_stage(
     return ensure_hold_reasons(updated)
 
 
+def _identity_note_for(item: Any, notes_by_chapter: Mapping[tuple[str, int], list[str]] | None) -> str:
+    """Identity-review / scenery-skip note recorded while this item's still was generated."""
+    if not notes_by_chapter or item.source_chapter is None:
+        return ""
+    notes = notes_by_chapter.get((item.novel, int(item.source_chapter))) or []
+    return " | ".join(dict.fromkeys(notes))
+
+
 def run_cadence(
     *,
     target: date,
@@ -275,6 +283,7 @@ def run_cadence(
     identity_approved = dict(identity_approved or {})
     prepared = None
     media_log_dir = None
+    identity_review_notes: dict[tuple[str, int], list[str]] = {}
     if with_media and not dry_run:
         from tools.weekday_cadence_media import check_bible_media_preflight
 
@@ -311,6 +320,7 @@ def run_cadence(
                 if match is None:
                     match = next((row for row in _items if _usable(row)), None)
                 role = "tiktok" if tuple(size) == tuple(STILL_SIZE_TIKTOK) else "still"
+                note_sink = identity_review_notes.setdefault((novel, int(chapter or 0)), [])
                 return generate_cadence_still(
                     novel,
                     chapter,
@@ -319,6 +329,8 @@ def run_cadence(
                     depiction=getattr(match, "depiction", "") if match else "",
                     caption=getattr(match, "caption", "") if match else "",
                     size=size,
+                    social_approves_identity=bool(getattr(config, "social_approves_identity", False)),
+                    identity_notes=note_sink,
                 )
 
         if not dry_run and produce_clip is None:
@@ -378,6 +390,9 @@ def run_cadence(
                 # no plan keyed by chapter would have reached.
                 reason = prepared.preflight_reason
             if not reason:
+                note = _identity_note_for(item, identity_review_notes)
+                if note:
+                    item.identity_review_note = note
                 continue
             item.status = STATUS_HELD
             item.hold_reason = reason

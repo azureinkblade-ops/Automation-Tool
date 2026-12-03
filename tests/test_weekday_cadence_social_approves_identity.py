@@ -116,7 +116,7 @@ def test_run_cadence_default_governed_with_media_is_ready(tmp_path, monkeypatch)
     en_fb = by_id["EN-facebook"]
     assert en_fb["depiction"] == "governed"
     assert en_fb["status"] == "ready" and not en_fb["hold_reason"] and en_fb["media"]
-    assert by_id["EN-x"]["status"] == "awaiting_david_post"
+    assert by_id["EN-x"]["status"] == "ready" and not by_id["EN-x"]["hold_reason"]
     assert by_id["HP-facebook"]["depiction"] == "unknown" and by_id["HP-facebook"]["status"] == "awaiting_approval"
     assert not [i for i in result["items"] if i.get("hold_reason") == "IDENTITY_AWAITING_APPROVAL"]
 
@@ -137,4 +137,4 @@ def test_run_cadence_default_gray_items_generate_and_are_not_held(tmp_path, monk
     assert ("SF", 117) in made
     sf = {i["id"]: i for i in result["items"]}
     assert sf["SF-facebook"]["source_chapter"] == 117 and sf["SF-facebook"]["media"]
-    assert sf["SF-x"]["status"] == "awaiting_david_post"
+    assert sf["SF-x"]["status"] == "ready"

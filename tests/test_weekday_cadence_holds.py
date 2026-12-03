@@ -18,6 +18,8 @@ from tools.weekday_cadence_posts import ClipResult, evaluate_tiktok_clip
 
 TZ = timezone_for("America/Phoenix")
 CFG = WeekdayCadenceConfig()
+# Intentional: legacy awaiting-David X routing is pinned with the switch off; default (on) routes X to ready.
+LEGACY_CFG = WeekdayCadenceConfig(social_approves_identity=False)
 
 
 def _item(status="ready", platform="tiktok", **kwargs) -> CadenceItem:
@@ -82,8 +84,10 @@ def test_approved_identity_does_not_block():
     assert item.status == "ready"
 
 
-def test_x_defaults_to_awaiting_david_post():
-    item = apply_x_default(_item(platform="x", status="ready"), CFG)
+def test_x_awaiting_david_post_when_switch_off_and_ready_for_social_by_default():
+    default = apply_x_default(_item(platform="x", status="ready"), CFG)
+    assert default.status == "ready" and default.hold_reason is None
+    item = apply_x_default(_item(platform="x", status="ready"), LEGACY_CFG)
     assert item.status == "awaiting_david_post"
     assert item.hold_reason == "AWAITING_DAVID_POST"
     held = apply_x_default(_item(platform="x", status="held", hold_reason="CHAPTER_SOURCE_UNVERIFIED:patreon"), CFG)
@@ -100,7 +104,7 @@ def test_x_is_never_identity_gated():
     deadline = approval_deadline_for("2026-11-23", CFG)
     item = _item(platform="x", status="ready", depiction="governed")
     item = apply_depiction_gate(item, approved=False, now=now, deadline=deadline)
-    item = apply_x_default(item, CFG)
+    item = apply_x_default(item, LEGACY_CFG)
     assert item.status == "awaiting_david_post"
     assert item.hold_reason == "AWAITING_DAVID_POST"
     ensure_hold_reasons([item])

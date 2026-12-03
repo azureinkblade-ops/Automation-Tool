@@ -216,6 +216,64 @@ def override_main_posts_resolution(size: tuple[int, int]) -> Iterator[None]:
         main_posts.build_main_posts_generation_spec = original
 
 
+IDENTITY_NOTE_SCENERY_SKIPPED = "IDENTITY_CHECK_SKIPPED:SCENERY_ONLY"
+IDENTITY_NOTE_REVIEW = "IDENTITY_REVIEW_NOTE"
+
+
+@contextmanager
+def cadence_identity_acceptance_scope(
+    *,
+    depiction: str,
+    notes: list[str] | None = None,
+) -> Iterator[None]:
+    """Cadence-only handling of the V2 identity acceptance check (Social approves media itself).
+
+    generate_promo_image_v2 runs enforce_identity_acceptance on every V2 still. The cadence prompt
+    has no durable AIVSB provenance, so a bank still is forced to "potentially governed" and bound to the
+    novel's lead (kael_veyra, liang, kai, jarek) even when the structured intent is ENVIRONMENT_ONLY, and
+    the spec carries no lead contract, so the check fails closed. Inside this scope only:
+
+    * structured not-governed / scenery-only depiction: the lead-character check is skipped (recorded).
+    * governed depiction: the check still runs and is written to its sidecar, but the image is kept in place
+      (no quarantine move) and the block is recorded as an identity-review note instead of raising.
+
+    Generation errors and missing media are untouched, and ENABLE_IDENTITY_PRESERVATION is never changed,
+    so every non-cadence caller keeps the fail-closed behavior.
+    """
+    from tools import identity_preservation as ip
+
+    original = ip.enforce_identity_acceptance
+    sink = notes if notes is not None else []
+
+    def scoped(image_path, *, path_id, error_cls=None, **kwargs):
+        if str(depiction or "").strip() == DEPICTION_NOT_GOVERNED:
+            sink.append(f"{IDENTITY_NOTE_SCENERY_SKIPPED}:{path_id}")
+            return ip.IdentityGateResult(
+                "NO", "BYPASS", True, False, "CADENCE_SCENERY_ONLY", path_id, str(image_path or "")
+            )
+        kwargs["quarantine"] = False
+        try:
+            return original(image_path, path_id=path_id, error_cls=error_cls, **kwargs)
+        except Exception as exc:  # noqa: BLE001
+            if not ip.is_identity_block(exc):
+                raise
+            result = getattr(exc, "identity_result", None)
+            reasons = getattr(result, "fail_reason", "") if result is not None else str(exc)
+            decision = getattr(result, "decision", "") if result is not None else ""
+            sink.append(f"{IDENTITY_NOTE_REVIEW}:{path_id}:decision={decision}:reasons={reasons}")
+            if result is None:
+                result = ip.IdentityGateResult(
+                    "YES", decision or "REJECT_REVIEW", True, True, str(reasons), path_id, str(image_path or "")
+                )
+            return result
+
+    ip.enforce_identity_acceptance = scoped  # type: ignore[assignment]
+    try:
+        yield
+    finally:
+        ip.enforce_identity_acceptance = original  # type: ignore[assignment]
+
+
 def generate_cadence_still(
     novel: str,
     chapter: int | None,
@@ -228,8 +286,12 @@ def generate_cadence_still(
     generate_promo: GeneratePromo | None = None,
     style: str = STILL_STYLE,
     size: tuple[int, int] = STILL_SIZE_FB_IG,
+    social_approves_identity: bool = False,
+    identity_notes: list[str] | None = None,
 ) -> Path:
     """Generate one still with generate_promo_image_v2. No stock/old/banked fallback.
+
+    social_approves_identity (config switch, set by the runner): see cadence_identity_acceptance_scope.
 
     ``size`` is applied by overriding Main Posts spec resolution for this call
     when it differs from the 1024x1024 profile default. It is never passed as
@@ -279,6 +341,12 @@ def generate_cadence_still(
         )
 
     def _invoke_scoped():
+        if social_approves_identity:
+            with cadence_identity_acceptance_scope(depiction=depiction, notes=identity_notes):
+                return _invoke_intent_scoped()
+        return _invoke_intent_scoped()
+
+    def _invoke_intent_scoped():
         # generate_promo_image_v2 builds its spec without the intent argument, so
         # bind the same structured intent as the ambient one for the Main Posts
         # canon gate. Structured evidence only; never prompt text.

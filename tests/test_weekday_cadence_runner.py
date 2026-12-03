@@ -69,8 +69,9 @@ a lamp still burns. Hundredfold Path ch 148 is up on Patreon, link in bio #webno
     assert data["config"]["publish_generated_media"] is False
     assert data["config"]["chapter_source"] == "patreon"
     ids = {item["id"]: item for item in data["items"]}
-    assert ids["EN-x"]["status"] == "awaiting_david_post"
-    assert ids["EN-x"]["hold_reason"] == "AWAITING_DAVID_POST"
+    # Intentional change: X is ready for Social to post (switch social_approves_identity, default on).
+    assert ids["EN-x"]["status"] == "ready"
+    assert not ids["EN-x"]["hold_reason"]
     assert ids["EN-x"]["media"] == []
     assert ids["EN-tiktok"]["status"] == "held"
     assert ids["EN-tiktok"]["hold_reason"] == "DRY_RUN:CLIP_STUBBED"

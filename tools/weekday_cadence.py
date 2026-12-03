@@ -63,6 +63,7 @@ from tools.weekday_cadence_config import (
     VIDEO_PLATFORMS,
     WEEKDAYS,
     WeekdayCadenceConfig,
+    X_STATUS as X_STATUS_DEFAULT,
 )
 from tools.weekday_cadence_bank_days import choose_for_platform, earliest_went_live_at, effective_numbered_bank_days
 from tools.weekday_cadence_manifest import CadenceItem, item_id
@@ -530,7 +531,14 @@ def apply_x_default(item: CadenceItem, config: WeekdayCadenceConfig) -> CadenceI
         return item
     if item.status == STATUS_HELD and item.hold_reason:
         return item
-    item.status = config.x_status or STATUS_AWAITING_DAVID
+    configured = config.x_status or STATUS_AWAITING_DAVID
+    if bool(getattr(config, "social_approves_identity", False)) and configured == X_STATUS_DEFAULT:
+        # Social posts X itself: ready for Social, not awaiting David. An explicit non-default
+        # config.x_status still wins; the switch off restores awaiting_david_post.
+        item.status = STATUS_READY
+        item.hold_reason = None
+        return item
+    item.status = configured
     if not item.hold_reason:
         item.hold_reason = HOLD_AWAITING_DAVID
     return item

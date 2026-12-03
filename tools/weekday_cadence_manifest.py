@@ -77,8 +77,15 @@ class CadenceItem:
     copy_source: str = ""
     depiction: str = DEPICTION_UNKNOWN
     visual: str = ""
+    identity_review_note: str = ""
 
     def to_dict(self) -> dict[str, Any]:
+        data = self._base_dict()
+        if self.identity_review_note:
+            data["identity_review_note"] = self.identity_review_note
+        return data
+
+    def _base_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
             "platform": self.platform,
@@ -133,6 +140,7 @@ class CadenceItem:
             copy_source=str(raw.get("copy_source") or ""),
             depiction=str(raw.get("depiction") or DEPICTION_UNKNOWN),
             visual=str(raw.get("visual") or ""),
+            identity_review_note=str(raw.get("identity_review_note") or ""),
         )
 
 
