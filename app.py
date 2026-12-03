@@ -20628,7 +20628,10 @@ def release_automation_worker(worker_id: str, max_jobs: int = 0) -> None:
                     lastError=str(exc)[:2000],
                 )
                 _save_release_automation_runtime(lastError=str(exc), failedJob=job, processed=processed, attempted=attempted)
-                if not retry or systemic_failure:
+                # A job failure is logged on the job and in the runtime state; the worker carries on with the next claimable
+                # job. Only a systemic failure (Chrome bridge down, connection refused, ...) stops the whole worker.
+                print(f"[release-automation] job {job.get('jobId')} {job.get('novel')}-{job.get('chapter')} {job.get('stage')} failed ({'retry' if retry else 'blocked'}): {str(exc)[:300]}")
+                if systemic_failure:
                     break
     finally:
         _save_release_automation_runtime(
@@ -20670,12 +20673,13 @@ def start_release_automation(max_jobs: int = 0) -> dict[str, Any]:
             return {
                 "ok": True,
                 "started": False,
-                "alreadyComplete": True,
+                "alreadyComplete": False,
+                "nothingClaimable": True,
                 "preflight": preflight,
                 "backlog": backlog,
                 "reconciliation": reconciliation,
                 "status": release_automation_status(),
-                "message": "All release jobs are already complete.",
+                "message": "Nothing claimable: no pending or retrying release jobs (blocked, running or failed jobs, if any, are not complete).",
             }
         RELEASE_AUTOMATION_STOP.clear()
         RELEASE_AUTOMATION_PAUSE.clear()
@@ -43187,7 +43191,7 @@ ${escapeHtml(errors)}</div>`);
         const data = await postJson('/api/release-automation-start', {});
         if (!data.ok) throw new Error(data.message || (data.preflight?.issues || []).join('\n') || 'Release automation could not start.');
         renderReleaseAutomationStatus(data.status || {});
-        statusEl.textContent = data.alreadyComplete ? data.message : 'Full release automation started.';
+        statusEl.textContent = (data.alreadyComplete || data.nothingClaimable) ? data.message : 'Full release automation started.';
       } catch (error) {
         statusEl.textContent = error.message;
       } finally {
