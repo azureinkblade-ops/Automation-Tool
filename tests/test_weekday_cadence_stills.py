@@ -232,3 +232,44 @@ def test_spec_with_resolution_does_not_mutate_original():
     updated = spec_with_resolution(original, STILL_SIZE_TIKTOK)
     assert original.model_execution.resolution == (1024, 1024)
     assert updated.model_execution.resolution == (720, 1280)
+
+def test_governed_caption_never_enters_environment_only_prompt(tmp_path: Path):
+    """Caption may feed the fail-closed name scan, but not the image prompt."""
+    calls = []
+    target = tmp_path / "SF-117-still.png"
+    caption = "Kael stands in the rain over the sanctuary terrace."
+    visual = "An empty stone terrace above a quiet valley, wind moving through banners."
+
+    def generate_promo(style, prompt, dest, **kwargs):
+        calls.append((style, prompt, Path(dest), kwargs))
+        _write_png(Path(dest))
+        return "v2:main-posts"
+
+    generate_cadence_still(
+        "SF",
+        117,
+        target=target,
+        visual=visual,
+        depiction=DEPICTION_NOT_GOVERNED,
+        caption=caption,
+        chapter_loader=lambda *_: {"title": "The Furnaces", "text": "unused chapter body"},
+        generate_promo=generate_promo,
+    )
+    assert len(calls) == 1
+    _style, prompt, _dest, kwargs = calls[0]
+    assert visual in prompt
+    assert "Soul" in prompt or "chapter 117" in prompt.lower() or "117" in prompt
+    lowered = prompt.lower()
+    assert "kael" not in lowered
+    assert caption.lower() not in lowered
+    assert "stands in the rain" not in lowered
+    scene = kwargs.get("scene_text") or ""
+    assert visual in scene or scene in {visual, None, ""}
+    assert "kael" not in str(scene).lower()
+    assert caption not in str(scene)
+    intent = kwargs.get("image_intent")
+    assert intent is not None
+    requested = getattr(intent, "requested_asset_type", None)
+    if requested is None and isinstance(intent, dict):
+        requested = intent.get("requested_asset_type")
+    assert requested == "ENVIRONMENT_ONLY"

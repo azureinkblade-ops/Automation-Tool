@@ -10,6 +10,9 @@ present in the caption are not repeated. X captions are left unchanged.
 from __future__ import annotations
 
 from tools.weekday_cadence_config import (
+    BANK_DAY_START,
+    COPY_BANK_RELATIVE,
+    COPY_BANK_V2_RELATIVE,
     DEPICTION_GOVERNED,
     DEPICTION_NOT_GOVERNED,
     DEPICTION_UNKNOWN,
@@ -20,6 +23,7 @@ from tools.weekday_cadence_config import (
 
 import re
 from dataclasses import dataclass
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -48,6 +52,7 @@ _DAY_HEADER = re.compile(
     r"^## Day\s+(\d+)\s+\(Week\s+\d+,\s+(Monday|Tuesday|Wednesday|Thursday|Friday)\)\s*$",
     re.MULTILINE,
 )
+_DATE_LINE = re.compile(r"^Date:\s*(\d{4}-\d{2}-\d{2})\s*$")
 _SUPPLEMENT_HEADER = re.compile(r"^## Supplement\b", re.MULTILINE)
 _CAPTION_LINE = re.compile(r"^- Caption:\s*(.*)$", re.MULTILINE)
 _TEXT_LINE = re.compile(r"^- Text:\s*(.*)$", re.MULTILINE)
@@ -270,7 +275,52 @@ def _extract_visual(block: str) -> str:
     return ""
 
 
-def parse_copy_bank(text: str) -> list[BankCaption]:
+class BankDateMismatchError(ValueError):
+    """A Date: line does not match the bank-day calendar. Never shift silently."""
+
+
+def calendar_date_for_bank_day(day: int, start: date) -> date:
+    """Return the calendar date for a 1-based bank day, skipping weekends."""
+    remaining = int(day) - 1
+    if remaining < 0:
+        raise ValueError(f"bank day must be >= 1, got {day}")
+    current = start
+    while remaining > 0:
+        current += timedelta(days=1)
+        if current.weekday() < 5:
+            remaining -= 1
+    return current
+
+
+def validate_bank_date_lines(text: str, *, start: date = BANK_DAY_START) -> None:
+    """Fail loudly when a Date: line disagrees with the bank-day calendar."""
+    for match in _DAY_HEADER.finditer(text or ""):
+        day = int(match.group(1))
+        rest = (text or "")[match.end():]
+        if rest.startswith("\n"):
+            rest = rest[1:]
+        first = rest.splitlines()[0] if rest else ""
+        found = _DATE_LINE.match(first)
+        if not found:
+            continue
+        actual = date.fromisoformat(found.group(1))
+        expected = calendar_date_for_bank_day(day, start)
+        if actual != expected:
+            raise BankDateMismatchError(
+                f"Copy bank Date: {actual.isoformat()} on Day {day} does not match "
+                f"the bank-day calendar date {expected.isoformat()} "
+                f"(BANK_DAY_START {start.isoformat()}, weekends skipped). "
+                f"Refusing to shift the day silently."
+            )
+
+
+def parse_copy_bank(
+    text: str,
+    *,
+    source: str = "copy_bank",
+    bank_day_start: date | None = None,
+) -> list[BankCaption]:
+    validate_bank_date_lines(text, start=bank_day_start or BANK_DAY_START)
     marks = _section_map(text)
     depiction_marks = _section_depiction_map(text)
     supplement_spans = _supplement_no_governed_spans(text)
@@ -314,6 +364,7 @@ def parse_copy_bank(text: str) -> list[BankCaption]:
                 text=body,
                 weekday=weekday,
                 needs_approval=needs_approval,
+                source=source,
                 bank_day=bank_day,
                 depiction=depiction,
                 visual=_extract_visual(block),
@@ -322,16 +373,72 @@ def parse_copy_bank(text: str) -> list[BankCaption]:
     return items
 
 
-def load_copy_bank(path: Path | None) -> list[BankCaption]:
+def _bank_source_label(path: Path, source: str | None) -> str:
+    if source:
+        return source
+    name = path.name
+    if name == Path(COPY_BANK_RELATIVE).name:
+        return COPY_BANK_RELATIVE
+    if name == Path(COPY_BANK_V2_RELATIVE).name:
+        return COPY_BANK_V2_RELATIVE
+    return "copy_bank"
+
+
+def load_copy_bank(
+    path: Path | None,
+    *,
+    source: str | None = None,
+    bank_day_start: date | None = None,
+) -> list[BankCaption]:
     if path is None:
         return []
     file_path = Path(path)
     if not file_path.is_file():
         return []
     try:
-        return parse_copy_bank(file_path.read_text(encoding="utf-8"))
+        text = file_path.read_text(encoding="utf-8")
     except OSError:
         return []
+    return parse_copy_bank(
+        text,
+        source=_bank_source_label(file_path, source),
+        bank_day_start=bank_day_start,
+    )
+
+
+def load_copy_banks(
+    root: Path,
+    *,
+    fallback_root: Path | None = None,
+    bank_day_start: date | None = None,
+) -> list[BankCaption]:
+    """Load v1, and v2 when present. Missing v2 leaves v1-only behavior unchanged."""
+    start = bank_day_start or BANK_DAY_START
+    roots: list[Path] = [Path(root)]
+    if fallback_root is not None:
+        alt = Path(fallback_root)
+        try:
+            same = alt.resolve() == roots[0].resolve()
+        except OSError:
+            same = False
+        if not same:
+            roots.append(alt)
+
+    def _existing(relative: str) -> Path | None:
+        for base in roots:
+            candidate = base / relative
+            if candidate.is_file():
+                return candidate
+        return None
+
+    items: list[BankCaption] = []
+    first = _existing(COPY_BANK_RELATIVE)
+    if first is not None:
+        items.extend(load_copy_bank(first, bank_day_start=start))
+    second = _existing(COPY_BANK_V2_RELATIVE)
+    if second is not None:
+        items.extend(load_copy_bank(second, bank_day_start=start))
+    return items
 
 
 def select_bank_caption(

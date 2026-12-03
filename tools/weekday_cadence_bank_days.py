@@ -4,20 +4,24 @@ Default pick mode maps calendar weekdays onto the bank's numbered days, starting
 at Monday 2026-12-07 = day 1, skipping Saturday and Sunday, and wrapping after
 the last day of a per-novel cycle.
 
-The cycle length is per novel: 10 numbered bank days plus one virtual day for
-each distinct Supplement chapter, in file order. EN therefore has a cycle of
-12 (days 11-12 = EN-139, EN-140), HA 16 (HA-94 to HA-99), HP 11 (HP-148), and
-SF 11 (SF-126). The Supplement itself has no numbered day; those items are the
-virtual days and also the newest-chapter fallback copy.
+The cycle length is per novel: the numbered bank days plus one virtual day
+for each distinct Supplement chapter, in file order. Numbered days come from
+the loaded bank files (10 when only weekday-bank-v1.md is present, 20 when
+weekday-bank-v2.md supplies days 11-20). The Supplement itself has no
+numbered day; those virtual days start after the last numbered day and are
+also the newest-chapter fallback copy. With both files loaded the cycles are
+EN 22 (days 21-22 = EN-139, EN-140), HA 26 (HA-94 to HA-99), HP 21 (HP-148),
+and SF 21 (SF-126). With only v1 they stay EN 12, HA 16, HP 11, and SF 11.
 
 Priority per novel and platform:
 (a) If the novel's newest live chapter went live within the last 7 days
     (ledger or override timestamp; skip if the time is unknown) and has
     exact-match copy, use it.
-(b) Otherwise, if the mapped day is 1-10, use that numbered bank item when
-    its source chapter is confirmed live.
-(c) If the mapped day is 11 or higher, use the corresponding Supplement
-    chapter (file order, per novel) when it is confirmed live and has copy.
+(b) Otherwise, if the mapped day is a numbered bank day, use that numbered
+    bank item when its source chapter is confirmed live.
+(c) If the mapped day is past the last numbered day, use the corresponding
+    Supplement chapter (file order, per novel) when it is confirmed live and
+    has copy.
 (d) Fall back to the newest live chapter with exact-match copy, else generated
     copy for that newest chapter.
 """
@@ -81,13 +85,32 @@ def supplement_chapters_in_file_order(items: Sequence[BankCaption], novel: str) 
     return seen
 
 
+def numbered_bank_days_from_items(
+    items: Sequence[BankCaption],
+    *,
+    default: int = NUMBERED_BANK_DAYS,
+) -> int:
+    days = [int(item.bank_day) for item in items if item.bank_day is not None]
+    return max(days) if days else int(default)
+
+
+def effective_numbered_bank_days(
+    items: Sequence[BankCaption],
+    *,
+    configured: int = NUMBERED_BANK_DAYS,
+) -> int:
+    """Never shrink a configured span; grow it when later bank files add days."""
+    return max(int(configured), numbered_bank_days_from_items(items, default=0) or 0, 1)
+
+
 def cycle_length_for_novel(
     items: Sequence[BankCaption],
     novel: str,
     *,
-    numbered_days: int = NUMBERED_BANK_DAYS,
+    numbered_days: int | None = None,
 ) -> int:
-    return int(numbered_days) + len(supplement_chapters_in_file_order(items, novel))
+    span = NUMBERED_BANK_DAYS if numbered_days is None else int(numbered_days)
+    return int(span) + len(supplement_chapters_in_file_order(items, novel))
 
 
 def parse_went_live_at(value: object, *, default_tz: timezone | None = None) -> datetime | None:
@@ -178,6 +201,14 @@ def _exact(
     )
 
 
+
+def _copy_source_of(copy: BankCaption | None) -> str:
+    if copy is None:
+        return COPY_GENERATED
+    source = str(getattr(copy, "source", "") or "").strip()
+    return source or COPY_BANK
+
+
 def choose_for_platform(
     *,
     novel: str,
@@ -202,7 +233,7 @@ def choose_for_platform(
         return BankDayChoice(
             chapter=newest_chapter,
             pick_rule=RULE_NEWEST_FALLBACK if copy is not None else RULE_GENERATED,
-            copy_source=COPY_BANK if copy is not None else COPY_GENERATED,
+            copy_source=_copy_source_of(copy),
             bank_day=mapped,
             cycle_length=cycle,
             caption=copy,
@@ -215,13 +246,13 @@ def choose_for_platform(
             return BankDayChoice(
                 chapter=newest_chapter,
                 pick_rule=RULE_RECENT_LIVE,
-                copy_source=COPY_BANK,
+                copy_source=_copy_source_of(copy),
                 bank_day=mapped,
                 cycle_length=cycle,
                 caption=copy,
             )
 
-    # (b) numbered bank day 1-10
+    # (b) numbered bank days (1 through numbered_days)
     if 1 <= mapped <= int(numbered_days):
         day_items = [
             item
@@ -249,13 +280,13 @@ def choose_for_platform(
                     return BankDayChoice(
                         chapter=chosen.chapter,
                         pick_rule=RULE_BANK_DAY,
-                        copy_source=COPY_BANK,
+                        copy_source=_copy_source_of(copy),
                         bank_day=mapped,
                         cycle_length=cycle,
                         caption=copy,
                     )
 
-    # (c) virtual supplement days 11+
+    # (c) virtual supplement days after the last numbered day
     if mapped > int(numbered_days):
         supplements = supplement_chapters_in_file_order(items, novel)
         index = mapped - int(numbered_days) - 1
@@ -267,7 +298,7 @@ def choose_for_platform(
                     return BankDayChoice(
                         chapter=chapter,
                         pick_rule=RULE_SUPPLEMENT_DAY,
-                        copy_source=COPY_BANK,
+                        copy_source=_copy_source_of(copy),
                         bank_day=mapped,
                         cycle_length=cycle,
                         caption=copy,
@@ -278,7 +309,7 @@ def choose_for_platform(
     return BankDayChoice(
         chapter=newest_chapter,
         pick_rule=RULE_NEWEST_FALLBACK if copy is not None else RULE_GENERATED,
-        copy_source=COPY_BANK if copy is not None else COPY_GENERATED,
+        copy_source=_copy_source_of(copy),
         bank_day=mapped,
         cycle_length=cycle,
         caption=copy,

@@ -25,6 +25,8 @@ CHAPTER_PICK_BANK_DAY = "bank_day"
 CHAPTER_PICKS = frozenset({CHAPTER_PICK_NEWEST_LIVE, CHAPTER_PICK_BANK_DAY})
 DEFAULT_CHAPTER_PICK = CHAPTER_PICK_BANK_DAY
 BANK_DAY_START = date(2026, 12, 7)
+# Default when only v1 is loaded. When later bank files are present,
+# numbered days are derived from the highest bank_day in those files.
 NUMBERED_BANK_DAYS = 10
 RECENT_LIVE_DAYS = 7
 
@@ -39,6 +41,7 @@ PUBLISH_GENERATED_MEDIA = False
 OUTPUT_DIRNAME = "daily-social"
 OVERRIDE_RELATIVE = "daily-social/patreon_live_overrides.json"
 COPY_BANK_RELATIVE = "daily-social/copy-bank/weekday-bank-v1.md"
+COPY_BANK_V2_RELATIVE = "daily-social/copy-bank/weekday-bank-v2.md"
 HASHTAG_SOURCE_PROMO_COPY = "promo_copy.social_profile"
 MANIFEST_JSON = "manifest.json"
 MANIFEST_MD = "manifest.md"

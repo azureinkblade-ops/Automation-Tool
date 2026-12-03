@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
 
@@ -33,7 +34,8 @@ from tools.weekday_cadence import (
     plan_day_items,
     weekday_name,
 )
-from tools.weekday_cadence_captions import captions_for_novel, load_copy_bank
+from tools.weekday_cadence_bank_days import effective_numbered_bank_days
+from tools.weekday_cadence_captions import captions_for_novel, load_copy_bank, load_copy_banks
 from tools.weekday_cadence_config import (
     COPY_BANK_RELATIVE,
     HOLD_GRAY_LOOK_UNDECIDED,
@@ -579,11 +581,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         alt = app_root / OVERRIDE_RELATIVE
         if not override_path.is_file() and alt.is_file():
             override_path = alt
-    bank_path = Path(args.copy_bank).resolve() if getattr(args, "copy_bank", None) else repo / COPY_BANK_RELATIVE
-    if not bank_path.is_file():
-        alt_bank = app_root / COPY_BANK_RELATIVE
-        if alt_bank.is_file():
-            bank_path = alt_bank
+    if getattr(args, "copy_bank", None):
+        copy_bank = load_copy_bank(Path(args.copy_bank).resolve(), bank_day_start=config.bank_day_start)
+    else:
+        copy_bank = load_copy_banks(repo, fallback_root=app_root, bank_day_start=config.bank_day_start)
+    numbered = effective_numbered_bank_days(copy_bank, configured=config.numbered_bank_days)
+    if numbered != config.numbered_bank_days:
+        config = replace(config, numbered_bank_days=numbered)
     try:
         payload = run_cadence(
             target=target,
@@ -599,7 +603,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 else None
             ),
             overrides=load_patreon_live_overrides(override_path),
-            copy_bank=load_copy_bank(bank_path),
+            copy_bank=copy_bank,
             with_media=bool(getattr(args, "with_media", False)),
         )
     except Exception as exc:

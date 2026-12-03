@@ -64,7 +64,7 @@ from tools.weekday_cadence_config import (
     WEEKDAYS,
     WeekdayCadenceConfig,
 )
-from tools.weekday_cadence_bank_days import choose_for_platform, earliest_went_live_at
+from tools.weekday_cadence_bank_days import choose_for_platform, earliest_went_live_at, effective_numbered_bank_days
 from tools.weekday_cadence_manifest import CadenceItem, item_id
 from tools.weekday_cadence_overrides import (
     PatreonLiveOverride,
@@ -718,7 +718,7 @@ def plan_day_items(
                     abbr, chapter, _records, source=_src, overrides=_ov
                 ),
                 start=config.bank_day_start,
-                numbered_days=config.numbered_bank_days,
+                numbered_days=effective_numbered_bank_days(list(bank or []), configured=config.numbered_bank_days),
                 recent_days=config.recent_live_days,
                 pick_mode=config.chapter_pick,
             )
