@@ -2784,15 +2784,6 @@ def claim_next_release_job(root: Path, worker_id: str) -> dict[str, Any] | None:
                       AND earlier_chapter.chapter_number < release_automation_jobs.chapter_number
                       AND earlier_chapter.status NOT IN ('verified','cancelled')
                   )
-                  AND NOT EXISTS (
-                    SELECT 1
-                    FROM release_automation_jobs AS phase_prerequisite
-                    WHERE phase_prerequisite.status NOT IN ('verified','cancelled')
-                      AND (
-                        (release_automation_jobs.stage='path_initiate' AND phase_prerequisite.stage='inner_disciple')
-                        OR (release_automation_jobs.stage='royal_road' AND phase_prerequisite.stage IN ('inner_disciple','path_initiate'))
-                      )
-                  )
                 ORDER BY CASE stage WHEN 'inner_disciple' THEN 0 WHEN 'path_initiate' THEN 1 ELSE 2 END,
                     scheduled_for, novel_abbr, chapter_number
                 LIMIT 1
