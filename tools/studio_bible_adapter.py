@@ -358,6 +358,71 @@ def environment_only_character_skip(
     return True, CANON_CHARACTER_SKIPPED_ENV_ONLY
 
 
+_PAREN_LABEL_RE = re.compile(r"\s*[\(\[][^\)\]]*[\)\]]")
+
+
+def _character_name_patterns(projection: "StudioBibleProjection") -> List["re.Pattern[str]"]:
+    """Word-bounded patterns for every cast name (full and parts) plus governed names."""
+    names: List[str] = []
+    for rec in tuple(projection.characters or ()):
+        full = str(getattr(rec, "name", "") or "").strip()
+        if not full:
+            continue
+        names.append(full)
+        names.extend(part for part in re.split(r"[\s_-]+", full) if len(part) >= 3)
+    pats = [
+        re.compile(rf"(?<!\w){re.escape(n)}(?:['\u2019]s)?(?!\w)", re.I)
+        for n in sorted(set(names), key=len, reverse=True)
+    ]
+    try:
+        from tools.identity_preservation import _NAME_PATTERNS
+
+        pats.extend(pat for _key, pat in _NAME_PATTERNS)
+    except Exception:  # pragma: no cover - cast names above still apply
+        pass
+    return pats
+
+
+_PERSON_FRAMING_RE = re.compile(
+    r"(?i)\b(?:head and shoulders|shoulders?|portrait|faces?|figures?|persons?|people|character|silhouette)\b"
+)
+
+
+def environment_only_framing(text: Any) -> str:
+    """Drop person-framing clauses (e.g. "head and shoulders") from camera text.
+
+    The default Bible camera intent frames a head-and-shoulders subject; for an
+    ENVIRONMENT_ONLY spec that would invite a person into a scenery plate.
+    """
+    clauses = [c.strip() for c in str(text or "").split(",")]
+    return ", ".join(c for c in clauses if c and not _PERSON_FRAMING_RE.search(c))
+
+
+def environment_display_name(
+    text: Any,
+    projection: "StudioBibleProjection",
+    *,
+    strip_parenthetical: bool = True,
+) -> str:
+    """Prompt-facing text for an ENVIRONMENT_ONLY spec.
+
+    Strips parenthetical arc labels such as "(Gray's arc)" and any cast or
+    governed character name (with possessive) so a location record like
+    "Sanctuary (Gray's arc)" reaches the prompt as "Sanctuary" and cannot draw a
+    person or tint the shot. Display only: the Studio Bible record is unchanged.
+    """
+    out = str(text or "")
+    if strip_parenthetical:
+        out = _PAREN_LABEL_RE.sub("", out)
+    for pat in _character_name_patterns(projection):
+        out = pat.sub("", out)
+    out = re.sub(r"\s+", " ", out)
+    out = re.sub(r"\s+([,;:.])", r"\1", out)
+    out = re.sub(r"^(?:[\s,;:+&/-]|and\b)+", "", out, flags=re.I)
+    out = re.sub(r"(?:[\s,;:+&/-]|and\b)+$", "", out, flags=re.I)
+    return out.strip()
+
+
 # Canon negative constraints that protect identity (mirrors visual_director).
 CANON_NEGATIVE_CONSTRAINTS = (
     "modern clothing", "modern objects", "incorrect weapon", "wrong clothing",

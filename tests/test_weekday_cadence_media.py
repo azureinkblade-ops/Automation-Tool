@@ -38,7 +38,7 @@ def test_identity_characters_map_to_approval_batch():
 def test_preflight_fails_when_comfy_port_busy_or_research_ffmpeg_is_running():
     ok, reason = gpu_preflight(port=8188, port_free=lambda _port: False, processes=[])
     assert ok is False
-    assert "COMFY_PORT_BUSY" in reason
+    assert "PORT_8188_IN_USE" in reason
     ok2, reason2 = gpu_preflight(
         port=8188,
         port_free=lambda _port: True,
@@ -1131,7 +1131,9 @@ def test_research_running_does_not_call_ensure_comfy(tmp_path: Path):
     assert calls == []
     assert result.preflight_ok is False
     assert "RESEARCH_PROCESS_RUNNING" in result.preflight_reason
-    assert result.generation_holds[("SF", 117)] == "GPU_PREFLIGHT:RESEARCH_PROCESS_RUNNING"
+    assert result.generation_holds[("SF", 117)].startswith(
+        "GPU_PREFLIGHT:RESEARCH_PROCESS_RUNNING:pid=unknown:python research_gpu_job.py"
+    )
 
 
 def test_gray_hand_items_are_not_generated_and_keep_ids(tmp_path: Path):
@@ -1143,7 +1145,7 @@ def test_gray_hand_items_are_not_generated_and_keep_ids(tmp_path: Path):
 
     tz = timezone_for("America/Phoenix")
     bank = load_copy_bank(Path("daily-social/copy-bank/weekday-bank-v1.md"))
-    cfg = WeekdayCadenceConfig(chapter_pick="bank_day", novels=("SF",))
+    cfg = WeekdayCadenceConfig(chapter_pick="bank_day", novels=("SF",), bank_day_start=date(2026, 11, 23))
     records = _records(
         ("SF", 117, {"patreonExists": True}),
         ("SF", 124, {"patreonExists": True}),

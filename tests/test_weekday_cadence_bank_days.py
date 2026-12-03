@@ -68,7 +68,7 @@ def _live(*chapters: int):
 
 def test_default_pick_mode_is_bank_day():
     assert WeekdayCadenceConfig().chapter_pick == "bank_day"
-    assert WeekdayCadenceConfig().bank_day_start == BANK_DAY_START == date(2026, 11, 23)
+    assert WeekdayCadenceConfig().bank_day_start == BANK_DAY_START == date(2026, 12, 7)
 
 
 def test_date_to_day_mapping_skips_weekends_and_wraps():

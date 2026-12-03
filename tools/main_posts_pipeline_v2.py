@@ -501,6 +501,27 @@ def build_main_posts_generation_spec(
             focal_point=str(sb.get("identity_lock") or ""),
         )
         magic_effects = str(sb.get("magic_effects") or "")
+        _env_display_audit = None
+        if _skip_char:
+            # Prompt-facing sanitiser for ENVIRONMENT_ONLY specs: no arc labels
+            # and no cast/governed character names in location text. The Studio
+            # Bible record itself is untouched.
+            _raw_env = environment
+            environment = _sba.environment_display_name(environment, projection)
+            magic_effects = _sba.environment_display_name(
+                magic_effects, projection, strip_parenthetical=False)
+            style_lighting = _sba.environment_display_name(
+                style_lighting, projection, strip_parenthetical=False)
+            cond_lighting = _sba.environment_display_name(
+                cond_lighting, projection, strip_parenthetical=False)
+            composition = dataclasses.replace(
+                composition,
+                camera=_sba.environment_only_framing(composition.camera),
+                shot_distance=_sba.environment_only_framing(composition.shot_distance),
+                framing=_sba.environment_only_framing(composition.framing),
+            )
+            if environment != _raw_env:
+                _env_display_audit = {"original": _raw_env, "sanitized": environment}
         negative_constraints = tuple(
             dict.fromkeys(list(negative_constraints) + list(sb["negative_constraints"]))
         )
@@ -518,6 +539,7 @@ def build_main_posts_generation_spec(
                     "canon_warnings": sb["canon_warnings"],
                     "canon_character_requirement": _char_requirement,
                     "canon_character_skip_reason": _skip_reason,
+                    "environment_display_name": _env_display_audit,
                 }
             )
     else:

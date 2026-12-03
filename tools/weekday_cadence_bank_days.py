@@ -1,7 +1,7 @@
 """Bank-day rotation for the weekday cadence picker.
 
 Default pick mode maps calendar weekdays onto the bank's numbered days, starting
-at Monday 2026-11-23 = day 1, skipping Saturday and Sunday, and wrapping after
+at Monday 2026-12-07 = day 1, skipping Saturday and Sunday, and wrapping after
 the last day of a per-novel cycle.
 
 The cycle length is per novel: 10 numbered bank days plus one virtual day for

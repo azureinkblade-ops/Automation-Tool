@@ -268,3 +268,79 @@ def test_cadence_still_binds_structured_intent_for_the_canon_gate(tmp_path):
     )
     assert seen["ambient"].depicted_characters
     assert seen["ambient"].background_only is None
+
+
+# --------------------------------------------- ENVIRONMENT_ONLY prompt hygiene
+
+
+def _prompt_for(spec) -> str:
+    from tools.main_posts_pipeline_v2 import _main_posts_positive_prompt
+
+    return _main_posts_positive_prompt(spec)
+
+
+def _all_character_name_patterns():
+    import re
+
+    names = set()
+    for short in ("sf", "en", "ha", "hp"):
+        for rec in _projection(short, "").characters:
+            names.add(rec.name)
+            names.update(p for p in re.split(r"[\s_-]+", rec.name) if len(p) >= 3)
+    names.update({"Gray", "Kai", "Kael", "Liang", "Jarek"})
+    return [re.compile(rf"(?<!\w){re.escape(n)}(?!\w)", re.I) for n in sorted(names)]
+
+
+SCENERY_CASES = [
+    ("Soul Forge Era", SF_TERRACE),
+    ("Soul Forge Era", SF_TOWERS),
+    ("Eternal Nexus", "A one-room apartment at night."),
+    ("Eternal Nexus", "Nexus city neon skyline."),
+    ("The Hundredfold Path", "A mountain sect courtyard."),
+    ("Heavenly Ascension System", "A back alley in rain."),
+]
+
+
+@pytest.mark.parametrize("novel,scene", SCENERY_CASES)
+def test_environment_only_prompt_has_no_character_name(novel, scene):
+    spec = _build(novel, scene, _intent())
+    prompt = _prompt_for(spec)
+    for pat in _all_character_name_patterns():
+        assert not pat.search(prompt), (pat.pattern, prompt)
+    assert "head and shoulders" not in prompt
+
+
+def test_sf117_terrace_location_is_sent_without_arc_label_or_gray():
+    meta: dict = {}
+    spec = _build("Soul Forge Era", SF_TERRACE, _intent(), meta=meta)
+    assert spec.content.environment == "Sanctuary"
+    assert "Gray" not in _prompt_for(spec)
+    assert meta["environment_display_name"] == {
+        "original": "Sanctuary (Gray's arc)",
+        "sanitized": "Sanctuary",
+    }
+
+
+def test_sanitizer_leaves_the_bible_record_unchanged_and_other_paths_alone():
+    projection = _projection("sf", SF_TERRACE)
+    assert any(loc.name == "Sanctuary (Gray's arc)" for loc in projection.locations)
+    # Without the structured scenery skip the location name is passed as before.
+    with pytest.raises(sba.CanonUnresolvedError):
+        _build("Soul Forge Era", SF_TERRACE)
+    en = _build("Eternal Nexus", "A one-room apartment at night.")
+    assert "Kael" in en.content.environment  # non-scenery spec: unchanged behaviour
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("Sanctuary (Gray's arc)", "Sanctuary"),
+        ("Kael's one-room apartment + NexusPod", "one-room apartment + NexusPod"),
+        ("Back alley (awakening)", "Back alley"),
+        ("Jarek and Gray's forge", "forge"),
+        ("Nexus city neon skyline", "Nexus city neon skyline"),
+        ("", ""),
+    ],
+)
+def test_environment_display_name_unit(raw, expected):
+    assert sba.environment_display_name(raw, _projection("sf", "")) == expected

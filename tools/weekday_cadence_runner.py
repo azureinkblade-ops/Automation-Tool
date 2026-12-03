@@ -37,6 +37,8 @@ from tools.weekday_cadence_captions import captions_for_novel, load_copy_bank
 from tools.weekday_cadence_config import (
     COPY_BANK_RELATIVE,
     HOLD_GRAY_LOOK_UNDECIDED,
+    HOLD_MEDIA_REQUIRED,
+    HOLD_NO_STILL,
     OVERRIDE_RELATIVE,
     PUBLISH_GENERATED_MEDIA,
     STATUS_HELD,
@@ -235,6 +237,7 @@ def run_cadence(
     bible_preflight=None,
     ensure_comfy=None,
     stop_comfy=None,
+    media_port_owner=None,
 ) -> dict[str, Any]:
     if config.publish_generated_media or PUBLISH_GENERATED_MEDIA:
         raise RuntimeError("weekday cadence refused to run with publishing enabled")
@@ -260,6 +263,8 @@ def run_cadence(
     clips_by_chapter: dict[tuple[str, int], Path] = {}
     identity_needed = dict(identity_needed or {})
     identity_approved = dict(identity_approved or {})
+    prepared = None
+    media_log_dir = None
     if with_media and not dry_run:
         from tools.weekday_cadence_media import check_bible_media_preflight
 
@@ -272,6 +277,7 @@ def run_cadence(
 
         work_dir = day_dir(out_root, target.isoformat(), output_dirname=config.output_dirname) / "media"
         work_dir.mkdir(parents=True, exist_ok=True)
+        media_log_dir = work_dir
         production_still = not dry_run and generate_still is None
         if production_still:
             from tools.weekday_cadence_stills import generate_cadence_still
@@ -336,6 +342,7 @@ def run_cadence(
             gpu_lease=gpu_lease,
             port_free=media_port_free,
             processes=media_processes,
+            port_owner=media_port_owner,
             items=planned,
             output_dir=work_dir,
             acquire_lease=gpu_lease is not None or (not dry_run and produce_clip is not None and gpu_lease is not None),
@@ -350,7 +357,16 @@ def run_cadence(
         for item in planned:
             if item.platform == "x" or item.source_chapter is None:
                 continue
-            reason = prepared.generation_holds.get((item.novel, int(item.source_chapter)))
+            if str(getattr(item, "hold_reason", "") or "") == HOLD_GRAY_LOOK_UNDECIDED:
+                continue
+            key = (item.novel, int(item.source_chapter))
+            reason = prepared.generation_holds.get(key)
+            if not reason and item.platform == "tiktok":
+                reason = prepared.tiktok_holds.get(key)
+            if not reason and not prepared.preflight_ok and prepared.preflight_reason:
+                # Preflight backed off: every media item says why, even one that
+                # no plan keyed by chapter would have reached.
+                reason = prepared.preflight_reason
             if not reason:
                 continue
             item.status = STATUS_HELD
@@ -403,6 +419,10 @@ def run_cadence(
         clips_by_chapter=clips_by_chapter,
     )
     apply_media_required_holds(planned)
+    media_preflight = None
+    if with_media:
+        media_preflight = _explain_media_holds(planned, prepared, dry_run=dry_run)
+        _log_media_preflight(media_preflight, media_log_dir, current)
     ensure_hold_reasons(planned)
     payload = build_manifest(
         target_date=target.isoformat(),
@@ -419,6 +439,7 @@ def run_cadence(
             "identityBatch": approval_inbox_entries(
                 planned, approval_deadline=format_timestamp(deadline)
             ),
+            **({"mediaPreflight": media_preflight} if media_preflight else {}),
         },
     )
     existing = None
@@ -428,6 +449,64 @@ def run_cadence(
     saved = save_day_bundle(day_path, payload, existing=existing)
     saved["_dayDir"] = str(day_path)
     return saved
+
+
+_GENERIC_MEDIA_HOLDS = (HOLD_MEDIA_REQUIRED, HOLD_NO_STILL)
+
+
+def _explain_media_holds(planned, prepared, *, dry_run: bool) -> dict[str, Any]:
+    """Make every held media item say why, and summarise the preflight.
+
+    A bare MEDIA_REQUIRED_MISSING / SOURCE_STILL_MISSING on a --with-media run
+    is never left unexplained: the actual preflight or generation reason is
+    appended (or NO_STILL_PRODUCED when nothing was recorded).
+    """
+    preflight_ok = True if prepared is None else bool(prepared.preflight_ok)
+    preflight_reason = "" if prepared is None else str(prepared.preflight_reason or "")
+    held: list[dict[str, str]] = []
+    for item in planned:
+        if item.platform == "x":
+            continue
+        reason = str(getattr(item, "hold_reason", "") or "")
+        if item.status == STATUS_HELD and reason in _GENERIC_MEDIA_HOLDS and not dry_run:
+            if not preflight_ok and preflight_reason:
+                why = preflight_reason
+            else:
+                why = "NO_STILL_PRODUCED:NO_BLOCK_RECORDED"
+            item.hold_reason = f"{reason}:{why}"
+            reason = item.hold_reason
+        if reason.startswith("GPU_PREFLIGHT:") or (
+            reason.split(":", 1)[0] in {h.split(":", 1)[0] for h in _GENERIC_MEDIA_HOLDS}
+            and item.status == STATUS_HELD
+        ):
+            held.append({"id": item.id, "hold_reason": reason})
+    return {
+        "ok": preflight_ok,
+        "reason": preflight_reason,
+        "heldItems": held,
+    }
+
+
+def _log_media_preflight(info: Mapping[str, Any] | None, log_dir, current) -> None:
+    """Print a one-line summary and append the reasons to the day's run log."""
+    if not info:
+        return
+    held = info.get("heldItems") or []
+    if info.get("ok") and not held:
+        return
+    reason = info.get("reason") or (held[0]["hold_reason"] if held else "")
+    print(f"MEDIA_PREFLIGHT_BACKOFF ok={info.get('ok')} held={len(held)} reason={reason}")
+    if log_dir is None:
+        return
+    try:
+        log_path = Path(log_dir) / "media-preflight.log"
+        stamp = format_timestamp(current)
+        lines = [f"{stamp} MEDIA_PREFLIGHT ok={info.get('ok')} reason={info.get('reason') or ''}"]
+        lines += [f"{stamp} HELD {row['id']} {row['hold_reason']}" for row in held]
+        with log_path.open("a", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + "\n")
+    except OSError:
+        return
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -460,7 +539,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--bank-day-start",
         default=None,
-        help="Monday that is bank day 1 (YYYY-MM-DD). Default: 2026-11-23.",
+        help="Monday that is bank day 1 (YYYY-MM-DD). Default: 2026-12-07.",
     )
     parser.add_argument("--timezone", default=None)
     parser.add_argument(

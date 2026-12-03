@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -231,19 +232,123 @@ def research_processes(
     return found
 
 
+PortOwnerLookup = Callable[[int], Mapping[str, Any] | None]
+
+_CMD_SNIPPET_LIMIT = 100
+_SECRET_FLAG_RE = re.compile(
+    r"(?i)(--?[\w-]*(?:token|secret|passw(?:or)?d|api[-_]?key|apikey|auth|cookie|bearer|credential)[\w-]*)([=\s:]+)(\"[^\"]*\"|'[^']*'|\S+)"
+)
+_SECRET_ASSIGN_RE = re.compile(
+    r"(?i)\b([\w.-]*(?:token|secret|passw(?:or)?d|api[-_]?key|apikey|cookie|credential)[\w.-]*)=(\"[^\"]*\"|'[^']*'|\S+)"
+)
+_BEARER_RE = re.compile(r"(?i)\b(bearer|basic)\s+\S+")
+_LONG_TOKEN_RE = re.compile(r"\b[A-Za-z0-9_\-+/=]{28,}\b")
+
+
+def redact_command_snippet(command: Any, limit: int = _CMD_SNIPPET_LIMIT) -> str:
+    """Short, single-line command text safe for a hold reason or log line.
+
+    Redacts secret-looking flags, assignments, bearer values and long opaque
+    tokens, collapses whitespace, strips colons that would break the reason
+    field, and truncates. Never returns the raw command line.
+    """
+    text = " ".join(str(command or "").split())
+    text = _SECRET_FLAG_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}<redacted>", text)
+    text = _SECRET_ASSIGN_RE.sub(lambda m: f"{m.group(1)}=<redacted>", text)
+    text = _BEARER_RE.sub(lambda m: f"{m.group(1)} <redacted>", text)
+    text = _LONG_TOKEN_RE.sub("<redacted>", text)
+    text = text.replace(":", "|")
+    if len(text) > limit:
+        text = text[: limit - 3].rstrip() + "..."
+    return text
+
+
+def _row_pid(row: Mapping[str, Any]) -> str:
+    for key in ("pid", "ProcessId", "processId"):
+        value = row.get(key)
+        if value not in (None, ""):
+            return str(value)
+    return "unknown"
+
+
+def _row_name(row: Mapping[str, Any]) -> str:
+    return str(row.get("name") or row.get("Name") or "").strip() or "unknown"
+
+
+def default_port_owner(
+    port: int,
+    *,
+    netstat_text: str | None = None,
+    lister: ProcessLister | None = None,
+) -> dict[str, Any] | None:
+    """Best-effort owner (pid + image name) of a listening TCP port. Read-only."""
+    text = netstat_text
+    if text is None:
+        try:
+            completed = subprocess.run(
+                ["netstat", "-ano", "-p", "TCP"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+            text = completed.stdout or ""
+        except Exception:
+            return None
+    pid = None
+    for line in str(text).splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[0].upper() == "TCP" and parts[3].upper() == "LISTENING":
+            if parts[1].rsplit(":", 1)[-1] == str(int(port)):
+                pid = parts[4]
+                break
+    if pid is None:
+        return None
+    name = "unknown"
+    try:
+        for row in (lister or list_local_processes)():
+            if _row_pid(row) == str(pid):
+                name = _row_name(row)
+                break
+    except Exception:
+        pass
+    return {"pid": pid, "name": name}
+
+
+def port_in_use_reason(port: int, owner: Mapping[str, Any] | None) -> str:
+    pid = _row_pid(owner) if owner else "unknown"
+    name = _row_name(owner) if owner else "unknown"
+    return f"GPU_PREFLIGHT:PORT_{int(port)}_IN_USE:pid={pid}:{name}"
+
+
+def research_busy_reason(busy: Sequence[Mapping[str, Any]]) -> str:
+    first = busy[0]
+    snippet = redact_command_snippet(first.get("command") or first.get("CommandLine") or "")
+    if not snippet:
+        snippet = _row_name(first)
+    extra = f":+{len(busy) - 1}_more" if len(busy) > 1 else ""
+    return f"GPU_PREFLIGHT:RESEARCH_PROCESS_RUNNING:pid={_row_pid(first)}:{snippet}{extra}"
+
+
 def gpu_preflight(
     *,
     port: int = COMFYUI_PORT,
     processes: Sequence[Mapping[str, Any]] | None = None,
     port_free: PortChecker | None = None,
     lister: ProcessLister | None = None,
+    port_owner: PortOwnerLookup | None = None,
 ) -> tuple[bool, str]:
     checker = port_free or default_port_free
     if not checker(int(port)):
-        return False, f"GPU_PREFLIGHT:COMFY_PORT_BUSY:{port}"
+        owner = None
+        if port_owner is not None:
+            owner = port_owner(int(port))
+        elif port_free is None:
+            owner = default_port_owner(int(port), lister=lister)
+        return False, port_in_use_reason(port, owner)
     busy = research_processes(processes, lister=lister)
     if busy:
-        return False, "GPU_PREFLIGHT:RESEARCH_PROCESS_RUNNING"
+        return False, research_busy_reason(busy)
     return True, ""
 
 
@@ -524,6 +629,7 @@ class MediaPreparation:
     clips_by_chapter: dict[tuple[str, int], Path] = field(default_factory=dict)
     tiktok_stills: dict[tuple[str, int], Path] = field(default_factory=dict)
     generation_holds: dict[tuple[str, int], str] = field(default_factory=dict)
+    tiktok_holds: dict[tuple[str, int], str] = field(default_factory=dict)
     identity_needed: dict[str, bool] = field(default_factory=dict)
     plans: list[StillPlan] = field(default_factory=list)
     preflight_ok: bool = True
@@ -637,6 +743,7 @@ def prepare_media(
     port_free: PortChecker | None = None,
     processes: Sequence[Mapping[str, Any]] | None = None,
     lister: ProcessLister | None = None,
+    port_owner: PortOwnerLookup | None = None,
     job_id: str = "weekday-cadence-media",
     items: Sequence[Any] | None = None,
     output_dir: Path | None = None,
@@ -727,8 +834,9 @@ def prepare_media(
         result.preflight_ok, result.preflight_reason = True, "DRY_RUN" if dry_run else ""
         return result
 
-    if research_gpu_busy(processes, lister=lister):
-        reason = "GPU_PREFLIGHT:RESEARCH_PROCESS_RUNNING"
+    busy_rows = research_processes(processes, lister=lister)
+    if busy_rows:
+        reason = research_busy_reason(busy_rows)
         result.preflight_ok = False
         result.preflight_reason = reason
         _hold_all_plans(result, plans, reason)
@@ -748,7 +856,8 @@ def prepare_media(
         result.preflight_reason = str(getattr(comfy, "reason", "") or "")
     else:
         ok, reason = gpu_preflight(
-            port=port, processes=processes, port_free=port_free, lister=lister
+            port=port, processes=processes, port_free=port_free, lister=lister,
+            port_owner=port_owner,
         )
         result.preflight_ok = ok
         result.preflight_reason = reason
@@ -811,14 +920,21 @@ def prepare_media(
                     generated = _call_generate_still(
                         generate_still, plan.novel, plan.chapter, size=STILL_SIZE_TIKTOK
                     )
-                except Exception:
+                except Exception as exc:
                     generated = None
+                    result.tiktok_holds[key] = (
+                        f"TIKTOK_STILL_BLOCKED:{type(exc).__name__}:{redact_command_snippet(exc, 90)}"
+                    )
                 if generated is not None and Path(generated).is_file():
                     if _still_pixel_size(generated) == STILL_SIZE_TIKTOK:
                         result.tiktok_stills[key] = Path(generated)
                         if plan.novel not in result.generated:
                             result.generated.append(plan.novel)
+                    else:
+                        result.tiktok_holds[key] = "TIKTOK_STILL_NOT_NATIVE_720X1280"
                     # Non-native artifacts are discarded. Never letterbox or pad.
+                elif generated is None and key not in result.tiktok_holds:
+                    result.tiktok_holds[key] = "TIKTOK_STILL_NOT_PRODUCED"
                 # TikTok-only failures do not write generation_holds (that map
                 # also flags the FB/IG square). Missing TikTok media is held later.
 
