@@ -37,6 +37,20 @@ DEFAULT_SHARE_STILL_ACROSS_STATIC = True
 X_STATUS = "awaiting_david_post"
 TIKTOK_READY_REQUIRES_WAN_SOCIAL_READY = True
 PUBLISH_GENERATED_MEDIA = False
+# Social approves governed-character (Kai, Kael, Liang, Jarek) and Gray-hand media itself,
+# so those items go straight to ready instead of IDENTITY_AWAITING_APPROVAL. Only broken or
+# missing media (and fail-closed generation) still hold. Set env
+# CADENCE_SOCIAL_APPROVES_IDENTITY=0 (or WeekdayCadenceConfig(social_approves_identity=False))
+# to restore the old hold-for-David behavior.
+SOCIAL_APPROVES_IDENTITY_ENV = "CADENCE_SOCIAL_APPROVES_IDENTITY"
+
+
+def _social_approves_identity_default() -> bool:
+    import os
+
+    raw = str(os.environ.get(SOCIAL_APPROVES_IDENTITY_ENV, "") or "").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
 
 OUTPUT_DIRNAME = "daily-social"
 OVERRIDE_RELATIVE = "daily-social/patreon_live_overrides.json"
@@ -112,6 +126,7 @@ class WeekdayCadenceConfig:
     x_status: str = X_STATUS
     tiktok_ready_requires_wan_social_ready: bool = TIKTOK_READY_REQUIRES_WAN_SOCIAL_READY
     publish_generated_media: bool = PUBLISH_GENERATED_MEDIA
+    social_approves_identity: bool = field(default_factory=_social_approves_identity_default)
     output_dirname: str = OUTPUT_DIRNAME
 
     def __post_init__(self) -> None:
@@ -171,5 +186,6 @@ class WeekdayCadenceConfig:
             "x_status": self.x_status,
             "tiktok_ready_requires_wan_social_ready": self.tiktok_ready_requires_wan_social_ready,
             "publish_generated_media": self.publish_generated_media,
+            "social_approves_identity": bool(self.social_approves_identity),
             "output_dirname": self.output_dirname,
         }

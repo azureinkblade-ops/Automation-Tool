@@ -552,8 +552,14 @@ def apply_depiction_gate(
     now: datetime,
     deadline: datetime,
     pipeline_depiction: str | None = None,
+    social_approves_identity: bool = False,
 ) -> CadenceItem:
-    """Per-item identity gate. Never uses novel membership. Never applies to X."""
+    """Per-item identity gate. Never uses novel membership. Never applies to X.
+
+    social_approves_identity (config switch, default on in the runner): Social approves governed
+    media itself, so a governed item is not held for David's approval. Unknown depiction evidence
+    and any media hold still fail closed.
+    """
     if item.platform == "x":
         return item
     if item.status == STATUS_HELD and item.hold_reason:
@@ -566,7 +572,7 @@ def apply_depiction_gate(
         return apply_identity_cutoff(
             item,
             needs_approval=True,
-            approved=approved,
+            approved=bool(approved or social_approves_identity),
             now=now,
             deadline=deadline,
         )
@@ -598,9 +604,12 @@ def shows_undecided_gray_hand(item: CadenceItem) -> bool:
     return bool(_GRAY_HAND_RE.search(text))
 
 
-def apply_gray_look_hold(item: CadenceItem) -> CadenceItem:
-    """Fail closed until David approves Gray's look. Does not choose a lead or relax canon."""
-    if item.platform == "x":
+def apply_gray_look_hold(item: CadenceItem, *, social_approves_identity: bool = False) -> CadenceItem:
+    """Fail closed until Gray's look is approved. Does not choose a lead or relax canon.
+
+    With social_approves_identity (config switch) Social approves Gray media itself: no hold.
+    """
+    if item.platform == "x" or social_approves_identity:
         return item
     if shows_undecided_gray_hand(item):
         item.status = STATUS_AWAITING_APPROVAL

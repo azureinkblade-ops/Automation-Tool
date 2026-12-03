@@ -201,7 +201,10 @@ def test_no_media_item_is_left_with_a_bare_generic_hold(tmp_path):
 
 
 def test_gray_hold_is_not_overwritten_by_preflight_reason(tmp_path):
-    cfg = WeekdayCadenceConfig(chapter_pick="bank_day", novels=("SF",), bank_day_start=date(2026, 11, 23))
+    # Intentional: legacy Gray-hold mode (switch off) so the hold reason is still asserted.
+    cfg = WeekdayCadenceConfig(
+        chapter_pick="bank_day", novels=("SF",), bank_day_start=date(2026, 11, 23), social_approves_identity=False
+    )
     bank_path = Path("daily-social/copy-bank/weekday-bank-v1.md")
     from tools.weekday_cadence_captions import load_copy_bank
 

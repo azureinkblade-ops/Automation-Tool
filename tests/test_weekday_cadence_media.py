@@ -314,7 +314,11 @@ def test_research_style_sf_item_reaches_media_and_x_stays_text_only(tmp_path: Pa
         ("HA", 99, {"patreonExists": True}),
         ("HP", 148, {"patreonExists": True}),
     )
-    cfg = WeekdayCadenceConfig(chapter_pick="newest_live", novels=("EN", "HP", "HA", "SF"))
+    # Intentional: legacy hold-for-David mode (switch off). Default-on behavior is in
+    # tests/test_weekday_cadence_social_approves_identity.py.
+    cfg = WeekdayCadenceConfig(
+        chapter_pick="newest_live", novels=("EN", "HP", "HA", "SF"), social_approves_identity=False
+    )
     result = run_cadence(
         target=__import__("datetime").date(2026, 11, 23),
         stage="pack",
@@ -675,7 +679,10 @@ the furnaces open. Soulforge Era ch 117 is up on Patreon, link in bio #webnovel 
         ("HA", 84, {"patreonExists": True}),
         ("HP", 139, {"patreonExists": True}),
     )
-    cfg = WeekdayCadenceConfig(chapter_pick="newest_live", novels=("EN", "HP", "HA", "SF"))
+    # Intentional: legacy hold-for-David mode (switch off).
+    cfg = WeekdayCadenceConfig(
+        chapter_pick="newest_live", novels=("EN", "HP", "HA", "SF"), social_approves_identity=False
+    )
     result = run_cadence(
         target=date(2026, 11, 23),
         stage="pack",
@@ -1145,7 +1152,10 @@ def test_gray_hand_items_are_not_generated_and_keep_ids(tmp_path: Path):
 
     tz = timezone_for("America/Phoenix")
     bank = load_copy_bank(Path("daily-social/copy-bank/weekday-bank-v1.md"))
-    cfg = WeekdayCadenceConfig(chapter_pick="bank_day", novels=("SF",), bank_day_start=date(2026, 11, 23))
+    # Intentional: legacy Gray-hold mode (switch off).
+    cfg = WeekdayCadenceConfig(
+        chapter_pick="bank_day", novels=("SF",), bank_day_start=date(2026, 11, 23), social_approves_identity=False
+    )
     records = _records(
         ("SF", 117, {"patreonExists": True}),
         ("SF", 124, {"patreonExists": True}),

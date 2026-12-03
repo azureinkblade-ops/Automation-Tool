@@ -206,8 +206,11 @@ def apply_stage(
             now=now,
             deadline=deadline,
             pipeline_depiction=sidecar,
+            social_approves_identity=bool(getattr(config, "social_approves_identity", False)),
         )
-        item = apply_gray_look_hold(item)
+        item = apply_gray_look_hold(
+            item, social_approves_identity=bool(getattr(config, "social_approves_identity", False))
+        )
         updated.append(item)
     return ensure_hold_reasons(updated)
 
@@ -257,7 +260,12 @@ def run_cadence(
         weekday=weekday_name(target),
         default_tz=current.tzinfo,
     )
-    planned = [apply_gray_look_hold(item) for item in planned]
+    planned = [
+        apply_gray_look_hold(
+            item, social_approves_identity=bool(getattr(config, "social_approves_identity", False))
+        )
+        for item in planned
+    ]
     stills = dict(stills or {})
     clips = dict(clips or {})
     stills_by_chapter: dict[tuple[str, int], Path] = {}
