@@ -192,6 +192,7 @@ def evaluate_required_canon(
     projection: "StudioBibleProjection",
     *,
     scene_text: str = "",
+    skip_character_requirement: bool = False,
 ) -> CanonEvaluation:
     """Evaluate required canon for bible-driven V2 (no optional-field broadening).
 
@@ -204,7 +205,14 @@ def evaluate_required_canon(
         codes.append(CanonStatus.UNKNOWN_NOVEL)
     primary = select_character_record(projection, scene)
     loc = select_location_record(projection, scene)
-    if primary is None or "content.subjects" in projection.unresolved_fields or "characters" in projection.unresolved_fields:
+    # skip_character_requirement is only ever True for a structured
+    # environment-only request that passed environment_only_character_skip();
+    # it drops the character-resolution requirement and nothing else.
+    if not skip_character_requirement and (
+        primary is None
+        or "content.subjects" in projection.unresolved_fields
+        or "characters" in projection.unresolved_fields
+    ):
         codes.append(CanonStatus.UNKNOWN_CHARACTER)
     # Unmatched implied setting returns loc=None (fail closed, no pool[0]
     # injection). That is not UNKNOWN_SCENE when the novel still has locations;
@@ -222,7 +230,7 @@ def evaluate_required_canon(
     # Scope contradictions to the selected character/location by name. Per-record
     # warnings currently accumulate the shared projection warning list, so name
     # matching avoids cross-novel false positives.
-    if primary is not None:
+    if primary is not None and not skip_character_requirement:
         pname = (primary.name or "").lower()
         if pname and any(
             "contradiction" in str(w).lower() and pname in str(w).lower()
@@ -244,11 +252,110 @@ def require_resolved_canon(
     projection: "StudioBibleProjection",
     *,
     scene_text: str = "",
+    skip_character_requirement: bool = False,
 ) -> None:
     """Fail closed when required canon is unresolved. Does not broaden to optional fields."""
-    ev = evaluate_required_canon(projection, scene_text=scene_text)
+    ev = evaluate_required_canon(
+        projection,
+        scene_text=scene_text,
+        skip_character_requirement=skip_character_requirement,
+    )
     if ev.status != CanonStatus.OK:
         raise CanonUnresolvedError(ev.status, ev.detail)
+
+
+# --------------------------------------------------------------------------- #
+# Structured environment-only character-requirement skip (David, 2026-12-03:
+# "Yes, let structured scenery-only images skip the lead-character check").
+# --------------------------------------------------------------------------- #
+
+CANON_CHARACTER_REQUIRED = "REQUIRED"
+CANON_CHARACTER_SKIPPED_ENV_ONLY = "SKIPPED_STRUCTURED_ENVIRONMENT_ONLY"
+_ENV_ONLY_ASSET_TYPE = "ENVIRONMENT_ONLY"
+_ENV_ONLY_ORIGIN_MAX = 160
+
+
+def _names_in_text(records: Tuple["CharacterVisualRecord", ...], text: str) -> Tuple[str, ...]:
+    return _matched_subject_names(records, text)
+
+
+def environment_only_character_skip(
+    intent: Any,
+    projection: "StudioBibleProjection",
+    *,
+    scene_text: str = "",
+    prompt: str = "",
+    character_id: str = "",
+) -> Tuple[bool, str]:
+    """Decide whether the lead-character requirement may be skipped.
+
+    Returns (eligible, reason). Eligible ONLY for a structured
+    ImageIntentRequest instance that says, in typed fields, that the image is
+    environment-only: ``background_only is True`` AND
+    ``requested_asset_type == "ENVIRONMENT_ONLY"`` AND a non-empty string
+    ``origin`` AND no structured depicted character. Everything else fails
+    closed (returns False): a missing / mapping / malformed intent, any depicted
+    character (a structured character always wins over the scenery flag), a
+    governed or cast name in the scene text, prompt or intent scene text, a
+    caller-supplied character_id, or a character-capable scene_subject /
+    asset_role. Prompt wording can never make an intent eligible: the prompt is
+    consulted only to veto.
+    """
+    try:
+        from tools.identity_preservation import (
+            ASSET_ROLE_CLASSES,
+            INTENT_GOVERNED,
+            SCENE_SUBJECT_CLASSES,
+            ImageIntentRequest,
+            governed_characters_in_text,
+        )
+    except Exception:  # pragma: no cover - identity module missing: fail closed
+        return False, "INTENT_MODULE_UNAVAILABLE"
+    if type(intent) is not ImageIntentRequest:
+        return False, "NO_STRUCTURED_INTENT_OBJECT"
+    origin = getattr(intent, "origin", None)
+    if (
+        not isinstance(origin, str)
+        or not origin.strip()
+        or len(origin) > _ENV_ONLY_ORIGIN_MAX
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in origin)
+    ):
+        return False, "MISSING_OR_MALFORMED_ORIGIN"
+    depicted = getattr(intent, "depicted_characters", None)
+    if not isinstance(depicted, tuple):
+        return False, "MALFORMED_DEPICTED_CHARACTERS"
+    if depicted:
+        return False, "STRUCTURED_DEPICTED_CHARACTER_PRESENT"
+    if getattr(intent, "background_only", None) is not True:
+        return False, "BACKGROUND_ONLY_NOT_STRUCTURED_TRUE"
+    asset_type = getattr(intent, "requested_asset_type", None)
+    if not isinstance(asset_type, str) or asset_type.strip().upper() != _ENV_ONLY_ASSET_TYPE:
+        return False, "REQUESTED_ASSET_TYPE_NOT_ENVIRONMENT_ONLY"
+    if str(character_id or "").strip():
+        return False, "CALLER_CHARACTER_ID_PRESENT"
+    subject = getattr(intent, "scene_subject", "")
+    if not isinstance(subject, str):
+        return False, "MALFORMED_SCENE_SUBJECT"
+    if subject.strip():
+        cls = SCENE_SUBJECT_CLASSES.get(re.sub(r"\s+", " ", subject.strip().lower()))
+        if cls is None or cls == INTENT_GOVERNED:
+            return False, "SCENE_SUBJECT_NOT_NON_DEPICTION"
+    role = getattr(intent, "asset_role", "")
+    if not isinstance(role, str):
+        return False, "MALFORMED_ASSET_ROLE"
+    if role.strip():
+        role_cls = ASSET_ROLE_CLASSES.get(re.sub(r"\s+", " ", role.strip().lower()))
+        if role_cls is None or role_cls == INTENT_GOVERNED:
+            return False, "ASSET_ROLE_NOT_NON_DEPICTION"
+    intent_scene = getattr(intent, "scene_text", "")
+    if not isinstance(intent_scene, str):
+        return False, "MALFORMED_INTENT_SCENE_TEXT"
+    haystack = " ".join(str(t or "") for t in (scene_text, prompt, intent_scene))
+    if governed_characters_in_text(haystack):
+        return False, "GOVERNED_CHARACTER_NAMED_IN_TEXT"
+    if _names_in_text(tuple(projection.characters or ()), haystack):
+        return False, "CAST_CHARACTER_NAMED_IN_TEXT"
+    return True, CANON_CHARACTER_SKIPPED_ENV_ONLY
 
 
 # Canon negative constraints that protect identity (mirrors visual_director).

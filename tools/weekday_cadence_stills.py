@@ -278,12 +278,25 @@ def generate_cadence_still(
             image_intent=intent,
         )
 
+    def _invoke_scoped():
+        # generate_promo_image_v2 builds its spec without the intent argument, so
+        # bind the same structured intent as the ambient one for the Main Posts
+        # canon gate. Structured evidence only; never prompt text.
+        if intent is None:
+            return _invoke()
+        try:
+            from tools.identity_preservation import image_intent_scope
+        except Exception:
+            return _invoke()
+        with image_intent_scope(intent):
+            return _invoke()
+
     try:
         if tuple(size) != tuple(STILL_SIZE_FB_IG):
             with override_main_posts_resolution(size):
-                source = _invoke()
+                source = _invoke_scoped()
         else:
-            source = _invoke()
+            source = _invoke_scoped()
     except Exception as exc:
         raise StillGenerationBlocked(f"STILL_GENERATION_BLOCKED:{type(exc).__name__}:{exc}") from exc
     if not source:

@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import dataclasses
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -413,6 +414,7 @@ def build_main_posts_generation_spec(
     scene_text: Optional[str] = None,
     studio_bible_enrich: bool = True,
     studio_bible_meta: Optional[Dict[str, Any]] = None,
+    image_intent: Any = None,
 ) -> GenerationSpec:
     """Construct a GenerationSpec bound to the Main Posts V2 profile.
 
@@ -446,13 +448,42 @@ def build_main_posts_generation_spec(
         scene = scene_text if scene_text is not None else prompt
         novel_id = _sba.normalize_novel_id(novel, empty_ok=False)
         projection = _sba.build_projection(novel_id, chapter, scene)
-        _sba.require_resolved_canon(projection, scene_text=scene)
+        # Structured environment-only skip (David, 2026-12-03). Only a typed
+        # ImageIntentRequest (explicit argument, else the ambient structured
+        # intent) can qualify; prompt wording never can. Style palette and
+        # environment canon stay required; only character resolution is skipped.
+        _intent = image_intent
+        if _intent is None:
+            try:
+                from tools.identity_preservation import current_image_intent
+                _intent = current_image_intent()
+            except Exception:
+                _intent = None
+        _skip_char, _skip_reason = _sba.environment_only_character_skip(
+            _intent, projection, scene_text=scene, prompt=prompt,
+            character_id=character_id,
+        )
+        _char_requirement = (
+            _sba.CANON_CHARACTER_SKIPPED_ENV_ONLY if _skip_char else _sba.CANON_CHARACTER_REQUIRED
+        )
+        _sba.require_resolved_canon(
+            projection, scene_text=scene, skip_character_requirement=_skip_char,
+        )
         proj_sha = _sba.projection_sha256(projection)
-        sb = _sba.derive_spec_inputs(projection, scene)
+        # An environment-only image must not pick up a lead or protagonist
+        # through novel membership: derive from a character-free projection.
+        sb = _sba.derive_spec_inputs(
+            dataclasses.replace(projection, characters=()) if _skip_char else projection,
+            scene,
+        )
         binding_ref = studio_bible_snapshot_ref or f"aivsb-{novel_id}-{chapter or 'general'}"
+        if _skip_char and not studio_bible_snapshot_ref:
+            binding_ref = f"{binding_ref}:canon_character={_char_requirement}"
         binding_sha = studio_bible_snapshot_sha256 or proj_sha
         # Merge canon context onto the existing GenerationSpec fields.
-        if sb["character_id"]:
+        if _skip_char:
+            character_id = ""
+        elif sb["character_id"]:
             character_id = sb["character_id"]
         content_subjects = sb["subjects"]
         environment = sb["environment"] or environment
@@ -485,6 +516,8 @@ def build_main_posts_generation_spec(
                     "enrichment_applied": True,
                     "unresolved_fields": sb["unresolved_fields"],
                     "canon_warnings": sb["canon_warnings"],
+                    "canon_character_requirement": _char_requirement,
+                    "canon_character_skip_reason": _skip_reason,
                 }
             )
     else:
