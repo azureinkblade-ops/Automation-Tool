@@ -2743,6 +2743,9 @@ def _release_job_row(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def claim_next_release_job(root: Path, worker_id: str) -> dict[str, Any] | None:
+    """Claim the next runnable job. A job whose payload carries a non-empty ``heldFor`` is never claimed, even when
+    pending (a durable per-chapter hold that survives a NET-PATREON-style mass unblock). Chapter order still holds
+    later chapters of the same novel/stage behind a held chapter, because its status is not verified/cancelled."""
     init_db(root)
     now = utc_now_text()
     with _LOCK:
@@ -2754,6 +2757,8 @@ def claim_next_release_job(root: Path, worker_id: str) -> dict[str, Any] | None:
                 WHERE release_automation_jobs.status IN ('pending','retrying')
                   AND release_automation_jobs.attempt_count < release_automation_jobs.max_attempts
                   AND (release_automation_jobs.next_attempt_at IS NULL OR release_automation_jobs.next_attempt_at='' OR release_automation_jobs.next_attempt_at<=?)
+                  AND CASE WHEN json_valid(release_automation_jobs.payload_json)
+                           THEN COALESCE(json_extract(release_automation_jobs.payload_json, '$.heldFor'), '') ELSE '' END = ''
                   AND NOT EXISTS (
                     SELECT 1
                     FROM release_automation_jobs AS prerequisite
