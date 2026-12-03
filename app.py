@@ -24626,7 +24626,11 @@ function tierNameFromText(text) {{
 }}
 
 function tierTrigger(page) {{
-  return page.locator('button[aria-label="Select tiers"], button[aria-haspopup="menu"][aria-label*="tier" i]').first();
+  // 2026-12 editor: the trigger is a plain menu button (dynamic id, no aria-label) whose text is "All tiers" / "N tiers" /
+  // a tier name. The old aria-label selectors stay as the first choice for older editors.
+  const legacy = page.locator('button[aria-label="Select tiers"], button[aria-haspopup="menu"][aria-label*="tier" i]');
+  const current = page.locator('button[aria-haspopup="menu"]').filter({{ hasText: /^\\s*(all tiers|\\d+\\s+tiers?|inner disciple|path initiate)/i }});
+  return legacy.or(current).first();
 }}
 
 async function tierTriggerInfo(page) {{
@@ -24634,10 +24638,11 @@ async function tierTriggerInfo(page) {{
   if (!(await trigger.count().catch(() => 0))) return {{ found: false, text: '', count: null, expanded: false }};
   const text = String(await trigger.innerText().catch(() => '')).replace(/\\s+/g, ' ').trim();
   const match = text.match(/(\\d+)\\s+tiers?/i);
+  const allTiers = /^all tiers\\b/i.test(text);
   return {{
     found: true,
     text,
-    count: match ? Number(match[1]) : null,
+    count: match ? Number(match[1]) : (allTiers ? PATREON_TIER_NAMES.length : null),
     expanded: (await trigger.getAttribute('aria-expanded').catch(() => null)) === 'true'
   }};
 }}
@@ -24948,33 +24953,60 @@ async function attachMedia(page, draft) {{
     return {{ attached: false, held: true, mediaStatus: 'HELD_IDENTITY', reason: String(hold.reason || 'identity approval missing'), imagePath: String(hold.imagePath || ''), sha256: String(hold.sha256 || '') }};
   }}
   if (!mediaPath || !fs.existsSync(mediaPath)) return {{ attached: false, reason: 'media missing', mediaPath }};
+  const uploadedMenu = page.locator('button[aria-label*="additional actions on the uploaded media" i]');
   if (draft.edit_url) {{
-    const existingMedia = page.locator('button[aria-label*="edit cover image media" i], img[alt*="preview" i], img[alt*="uploaded" i]').first();
-    if (await existingMedia.count().catch(() => 0)) {{
-      return {{ attached: true, reason: 'existing draft media verified', mediaPath }};
+    // Reuse path: the draft's old image must never survive. Delete every existing post image (media menu -> Delete) before the
+    // current image is uploaded; if one cannot be removed, fail closed instead of publishing the old image.
+    for (let attempt = 0; attempt < 6 && await uploadedMenu.count().catch(() => 0); attempt += 1) {{
+      await uploadedMenu.first().click({{ force: true, timeout: 5000 }}).catch(() => null);
+      await page.waitForTimeout(500);
+      await page.getByRole('menuitem', {{ name: /^delete$/i }}).first().click({{ timeout: 5000 }}).catch(() => null);
+      await page.waitForTimeout(700);
+      const confirmDelete = page.getByRole('dialog').getByRole('button', {{ name: /^(delete|remove|yes|confirm)/i }}).last();
+      if (await confirmDelete.count().catch(() => 0)) await confirmDelete.click({{ timeout: 5000 }}).catch(() => null);
+      await page.waitForTimeout(1200);
     }}
+    const stale = await uploadedMenu.count().catch(() => 0);
+    if (stale) return {{ attached: false, reason: 'stale draft image could not be removed', staleImages: stale, mediaPath }};
   }}
-  const beforeImages = await page.locator('img').count().catch(() => 0);
+  const beforeImages = await uploadedMenu.count().catch(() => 0);
+  // Put the cursor at the top of the body, then use the toolbar Image button: its file input is the one that accepts
+  // image/* MIME types. (The input that accepts ".jpg, .jpeg, ..." is the thumbnail upload, which is not saved with the post.)
+  const bodyEditor = page.locator('.ProseMirror[contenteditable="true"]').first();
+  await bodyEditor.click({{ position: {{ x: 50, y: 60 }}, timeout: 5000 }}).catch(() => null);
+  await page.keyboard.press('Control+Home').catch(() => null);
   await page.getByRole('button', {{ name: /^Image$/ }}).click({{ timeout: 5000 }}).catch(async () => {{
     await page.getByText('Image', {{ exact: true }}).click({{ timeout: 5000 }}).catch(() => null);
   }});
   await page.waitForTimeout(1000);
   const inputs = page.locator('input[type="file"]');
   const count = await inputs.count().catch(() => 0);
-  for (let i = count - 1; i >= 0; i--) {{
-    const input = inputs.nth(i);
-    const accept = await input.evaluate(el => el.getAttribute('accept') || '').catch(() => '');
-    const loweredAccept = String(accept || '').toLowerCase();
-    const acceptsImage = !loweredAccept || loweredAccept.includes('image') || loweredAccept.includes('.png') || loweredAccept.includes('.jpg') || loweredAccept.includes('.jpeg') || loweredAccept.includes('.webp');
-    if (!acceptsImage) continue;
+  const candidates = [];
+  for (let i = 0; i < count; i += 1) {{
+    const accept = String(await inputs.nth(i).evaluate(el => el.getAttribute('accept') || '').catch(() => '')).toLowerCase();
+    if (/^image\\//.test(accept)) candidates.unshift(i);
+    else if (/image\\//.test(accept) && !accept.startsWith('video')) candidates.push(i);
+  }}
+  for (const i of candidates) {{
     try {{
-      await input.setInputFiles(mediaPath, {{ timeout: 12000 }});
-      await page.waitForTimeout(8000);
-      const afterImages = await page.locator('img').count().catch(() => 0);
-      return {{ attached: afterImages > beforeImages, mediaPath, index: i, beforeImages, afterImages }};
+      await inputs.nth(i).setInputFiles(mediaPath, {{ timeout: 12000 }});
+      // The image is attached only when the uploaded media (gallery) shows up with a loaded patreonusercontent image.
+      let loaded = false;
+      for (let wait = 0; wait < 30 && !loaded; wait += 1) {{
+        await page.waitForTimeout(1000);
+        loaded = await page.evaluate(() => Array.from(document.querySelectorAll('img')).some(img => /patreonusercontent\\.com/i.test(img.src) && img.naturalWidth > 0 && !img.closest('.ProseMirror')));
+      }}
+      const afterImages = await uploadedMenu.count().catch(() => 0);
+      return {{ attached: loaded && afterImages > beforeImages, mediaPath, index: i, beforeImages, afterImages, loaded }};
     }} catch (_) {{}}
   }}
   return {{ attached: false, reason: 'no working image input', inputCount: count }};
+}}
+
+// 2026-12 editor: the editor's primary action is "Next" (Create -> Preview); Publish/Schedule only appears on the Preview step.
+async function patreonNextReady(page) {{
+  const next = page.getByRole('button', {{ name: /^next$/i }}).first();
+  return Boolean(await next.count().catch(() => 0)) && !(await next.isDisabled().catch(() => true));
 }}
 
 async function verifyPatreonDraft(page, draft, row) {{
@@ -25030,14 +25062,17 @@ async function verifyPatreonDraft(page, draft, row) {{
       : page.getByRole('button', {{ name: /publish now|publish/i }}).first();
     const scheduleReady = Boolean(await scheduleAction.count().catch(() => 0)) && !(await scheduleAction.isDisabled().catch(() => true));
     const publishReady = Boolean(await publishAction.count().catch(() => 0)) && !(await publishAction.isDisabled().catch(() => true));
-    checks.action = scheduleReady || publishReady;
-    checks.actionName = scheduleReady ? 'Schedule' : 'PublishForSchedule';
+    const nextReady = await patreonNextReady(page);
+    checks.action = scheduleReady || publishReady || nextReady;
+    checks.actionName = scheduleReady ? 'Schedule' : (publishReady ? 'PublishForSchedule' : 'NextThenPublish');
   }} else {{
     checks.date = true;
     checks.time = true;
     const action = page.getByRole('button', {{ name: /publish now|publish/i }}).first();
-    checks.action = Boolean(await action.count().catch(() => 0)) && !(await action.isDisabled().catch(() => true));
-    checks.actionName = 'Publish';
+    const publishReadyNow = Boolean(await action.count().catch(() => 0)) && !(await action.isDisabled().catch(() => true));
+    const nextReadyNow = await patreonNextReady(page);
+    checks.action = publishReadyNow || nextReadyNow;
+    checks.actionName = publishReadyNow ? 'Publish' : 'NextThenPublish';
   }}
   const required = ['title', 'body', 'media', 'paidAccess', 'tierAccess', 'tiers', 'date', 'time', 'action'];
   return {{ ok: required.every(key => checks[key] === true), checks, required }};
@@ -25061,7 +25096,9 @@ async function verifyPersistedPatreonPost(page, draft) {{
   if (!postId || persistedUrl.includes('/posts/new')) {{
     return {{ ok: false, checks: {{ canonicalPostUrl: false }}, required: ['canonicalPostUrl'], pageUrl: persistedUrl }};
   }}
-  await page.reload({{ waitUntil: 'domcontentloaded', timeout: 60000 }});
+  // After publishing the page may no longer be the editor; read back from the post's editor URL.
+  if (/\\/edit(?:[?#].*)?$/i.test(persistedUrl)) await page.reload({{ waitUntil: 'domcontentloaded', timeout: 60000 }});
+  else await page.goto(`https://www.patreon.com/posts/${{postId}}/edit`, {{ waitUntil: 'domcontentloaded', timeout: 60000 }});
   await page.waitForTimeout(2500);
 
   const checks = {{ canonicalPostUrl: patreonPostId(page.url()) === postId }};
@@ -25095,13 +25132,17 @@ async function verifyPersistedPatreonPost(page, draft) {{
 
   const dateInput = page.locator('input[type="date"]:visible').first();
   const timeInput = page.locator('input[type="time"]:visible').first();
-  checks.date = (await dateInput.inputValue().catch(() => '')) === String(draft.publish_date || '');
-  checks.time = (await timeInput.inputValue().catch(() => '')).slice(0, 5) === String(draft.publish_time || '09:00').slice(0, 5);
+  // Date/time are only editable (and only verified) for a scheduled post; a publish-now post has none.
+  const nowPersist = new Date();
+  const todayPersist = `${{nowPersist.getFullYear()}}-${{String(nowPersist.getMonth() + 1).padStart(2, '0')}}-${{String(nowPersist.getDate()).padStart(2, '0')}}`;
+  const scheduledPost = Boolean(draft.publish_date) && String(draft.publish_date) > todayPersist;
+  checks.date = scheduledPost ? (await dateInput.inputValue().catch(() => '')) === String(draft.publish_date || '') : true;
+  checks.time = scheduledPost ? (await timeInput.inputValue().catch(() => '')).slice(0, 5) === String(draft.publish_time || '09:00').slice(0, 5) : true;
   const heldIdentity = String(draft.media_status || '') === 'HELD_IDENTITY';
   checks.mediaStatus = heldIdentity ? 'HELD_IDENTITY' : 'CHECKED';
   checks.mediaRelaxed = heldIdentity ? 'HELD_IDENTITY' : '';
   checks.media = heldIdentity ? true : (await waitForPatreonMediaReady(page, 30000)
-    && Boolean(await page.locator('button[aria-label*="edit cover image media" i], img[alt*="post preview" i], img[alt*="uploaded" i]').count().catch(() => 0)));
+    && Boolean(await page.locator('button[aria-label*="edit cover image media" i], img[alt*="post preview" i], img[alt*="uploaded" i], button[aria-label*="additional actions on the uploaded media" i]').count().catch(() => 0)));
 
   const required = ['canonicalPostUrl', 'title', 'body', 'paidAccess', 'tierAccess', 'tiers', 'date', 'time', 'media'];
   return {{ ok: required.every(key => checks[key] === true), checks, required, pageUrl: page.url(), postId, readback: {{ bodyWords: readbackBodyWords, tierStates, paidFound: checks.paidFound, paidChecked: checks.paidChecked, mediaStatus: checks.mediaStatus }} }};
@@ -25109,13 +25150,31 @@ async function verifyPersistedPatreonPost(page, draft) {{
 
 async function submitPatreonDraft(page, verification, draft) {{
   if (!verification || !verification.ok) return {{ submitted: false, verified: false, reason: 'pre-submit verification failed' }};
-  const scheduled = ['Schedule', 'PublishForSchedule'].includes(verification.checks.actionName);
-  const name = verification.checks.actionName === 'Schedule' ? 'Schedule' : /publish now|publish/i;
+  let actionName = verification.checks.actionName;
+  if (actionName === 'NextThenPublish') {{
+    // 2026-12 editor: Next opens the Preview step; Publish (or Schedule) is the final action there.
+    const next = page.getByRole('button', {{ name: /^next$/i }}).first();
+    if (!(await next.count().catch(() => 0)) || await next.isDisabled().catch(() => true)) {{
+      return {{ submitted: false, verified: false, reason: 'Next step is unavailable' }};
+    }}
+    await next.click({{ timeout: 10000 }});
+    const finalButton = page.getByRole('button', {{ name: /^(publish|schedule)( now)?$/i }}).last();
+    await finalButton.waitFor({{ state: 'visible', timeout: 20000 }}).catch(() => null);
+    if (!(await finalButton.count().catch(() => 0)) || !(await finalButton.isVisible().catch(() => false)) || await finalButton.isDisabled().catch(() => true)) {{
+      return {{ submitted: false, verified: false, reason: 'publish step did not appear after Next' }};
+    }}
+    const finalLabel = String(await finalButton.innerText().catch(() => '')).trim();
+    const nowDate = new Date();
+    const todayLocal = `${{nowDate.getFullYear()}}-${{String(nowDate.getMonth() + 1).padStart(2, '0')}}-${{String(nowDate.getDate()).padStart(2, '0')}}`;
+    actionName = /^schedule/i.test(finalLabel) ? 'Schedule' : ((draft.publish_date && draft.publish_date > todayLocal) ? 'PublishForSchedule' : 'Publish');
+  }}
+  const scheduled = ['Schedule', 'PublishForSchedule'].includes(actionName);
+  const name = actionName === 'Schedule' ? 'Schedule' : /publish now|publish/i;
   const taggedPublishAction = page.locator('button[data-tag="make-a-post-action-publish"]:visible').first();
   const publishAction = await taggedPublishAction.count().catch(() => 0)
     ? taggedPublishAction
     : page.getByRole('button', {{ name: /publish now|publish/i }}).first();
-  const action = verification.checks.actionName === 'PublishForSchedule'
+  const action = actionName === 'PublishForSchedule'
     ? publishAction
     : page.getByRole('button', {{ name, exact: name === 'Schedule' }}).first();
   if (!(await action.count().catch(() => 0)) || await action.isDisabled().catch(() => true)) {{
@@ -29340,6 +29399,7 @@ def patreon_draft_payload(folder: str, *, ignore_existing: bool = False, tier_st
         "media_name": media_path.name if media_path else "",
         "media_status": PATREON_MEDIA_HELD_STATUS if media_hold else ("ATTACH" if media_path else "NONE"),
         "media_hold": media_hold,
+        "media_review_note": __import__("tools.release_identity_scope", fromlist=["review_note_for"]).review_note_for(media_path) if media_path else "",
         "publish_date": publish_date,
         "publish_time": publish_time,
         "path_initiate_date": path_initiate_date,
@@ -29373,6 +29433,13 @@ def patreon_media_identity_hold(media_path: Any, folder: Any = None, metadata: A
         if ok:
             return {}
         reason = str(why or "IDENTITY_APPROVAL_MISSING")
+        # social_approves_identity (same switch as the weekday cadence): a governed depiction that only lacks an identity
+        # approval keeps its image and gets a review note; errors / missing / quarantined / tampered media still hold.
+        from tools.release_identity_scope import bypass_publish_hold
+        _note = bypass_publish_hold(path, reason, path_id=path_id, folder=folder)
+        if _note:
+            print(f"[identity-publish] {path_id} kept under Social approval: {path.name}:{reason}")
+            return {}
     except Exception as exc:  # noqa: BLE001 - any gate error holds the image
         reason = f"IDENTITY_GATE_ERROR:{type(exc).__name__}:{str(exc)[:200]}"
     sha = ""
@@ -29399,7 +29466,6 @@ def patreon_select_media_with_identity_gate(post_folder: Path, metadata: dict[st
     return (None if hold else media), hold
 
 
-        "media_review_note": __import__("tools.release_identity_scope", fromlist=["review_note_for"]).review_note_for(media_path) if media_path else "",
 def write_patreon_attach_media_playwright_script(folder: Path, job: dict[str, Any]) -> Path:
     script = folder / "patreon-attach-media-playwright.js"
     script.write_text(
@@ -29427,25 +29493,23 @@ function tierNameFromText(text) {{
 }}
 
 function tierTrigger(page) {{
-  return page.locator('button[aria-label="Select tiers"], button[aria-haspopup="menu"][aria-label*="tier" i]').first();
+  // 2026-12 editor: the trigger is a plain menu button (dynamic id, no aria-label) whose text is "All tiers" / "N tiers" /
+  // a tier name. The old aria-label selectors stay as the first choice for older editors.
+  const legacy = page.locator('button[aria-label="Select tiers"], button[aria-haspopup="menu"][aria-label*="tier" i]');
+  const current = page.locator('button[aria-haspopup="menu"]').filter({{ hasText: /^\\s*(all tiers|\\d+\\s+tiers?|inner disciple|path initiate)/i }});
+  return legacy.or(current).first();
 }}
 
 async function tierTriggerInfo(page) {{
   const trigger = tierTrigger(page);
   if (!(await trigger.count().catch(() => 0))) return {{ found: false, text: '', count: null, expanded: false }};
-        # social_approves_identity (same switch as the weekday cadence): a governed depiction that only lacks an identity
-        # approval keeps its image and gets a review note; errors / missing / quarantined / tampered media still hold.
-        from tools.release_identity_scope import bypass_publish_hold
-        _note = bypass_publish_hold(path, reason, path_id=path_id, folder=folder)
-        if _note:
-            print(f"[identity-publish] {path_id} kept under Social approval: {path.name}:{reason}")
-            return {}
   const text = String(await trigger.innerText().catch(() => '')).replace(/\\s+/g, ' ').trim();
   const match = text.match(/(\\d+)\\s+tiers?/i);
+  const allTiers = /^all tiers\\b/i.test(text);
   return {{
     found: true,
     text,
-    count: match ? Number(match[1]) : null,
+    count: match ? Number(match[1]) : (allTiers ? PATREON_TIER_NAMES.length : null),
     expanded: (await trigger.getAttribute('aria-expanded').catch(() => null)) === 'true'
   }};
 }}
@@ -29941,7 +30005,11 @@ function tierNameFromText(text) {{
 }}
 
 function tierTrigger(page) {{
-  return page.locator('button[aria-label="Select tiers"], button[aria-haspopup="menu"][aria-label*="tier" i]').first();
+  // 2026-12 editor: the trigger is a plain menu button (dynamic id, no aria-label) whose text is "All tiers" / "N tiers" /
+  // a tier name. The old aria-label selectors stay as the first choice for older editors.
+  const legacy = page.locator('button[aria-label="Select tiers"], button[aria-haspopup="menu"][aria-label*="tier" i]');
+  const current = page.locator('button[aria-haspopup="menu"]').filter({{ hasText: /^\\s*(all tiers|\\d+\\s+tiers?|inner disciple|path initiate)/i }});
+  return legacy.or(current).first();
 }}
 
 async function tierTriggerInfo(page) {{
@@ -29949,10 +30017,11 @@ async function tierTriggerInfo(page) {{
   if (!(await trigger.count().catch(() => 0))) return {{ found: false, text: '', count: null, expanded: false }};
   const text = String(await trigger.innerText().catch(() => '')).replace(/\\s+/g, ' ').trim();
   const match = text.match(/(\\d+)\\s+tiers?/i);
+  const allTiers = /^all tiers\\b/i.test(text);
   return {{
     found: true,
     text,
-    count: match ? Number(match[1]) : null,
+    count: match ? Number(match[1]) : (allTiers ? PATREON_TIER_NAMES.length : null),
     expanded: (await trigger.getAttribute('aria-expanded').catch(() => null)) === 'true'
   }};
 }}
