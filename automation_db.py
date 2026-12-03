@@ -2680,6 +2680,12 @@ def enqueue_release_jobs(root: Path, jobs: list[dict[str, Any]]) -> dict[str, in
                     continue
                 key = release_job_key(abbr, chapter, stage, scheduled_for)
                 job_id = hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
+                # Strictly no-duplicate: a chapter+stage that already has a job row (any status, any date)
+                # never gets a second row. Re-dating a job changes its date but not its job_key, so the
+                # queue-date key alone let the backlog build insert duplicates.
+                if conn.execute("SELECT 1 FROM release_automation_jobs WHERE novel_abbr=? AND chapter_number=? AND stage=? LIMIT 1", (abbr, chapter, stage)).fetchone():
+                    existing += 1
+                    continue
                 payload = dict(raw)
                 payload.update({"jobId": job_id, "jobKey": key, "abbr": abbr, "chapter": chapter, "stage": stage, "scheduledFor": scheduled_for})
                 cursor = conn.execute(
