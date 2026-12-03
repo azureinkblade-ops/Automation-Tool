@@ -2770,7 +2770,7 @@ def claim_next_release_job(root: Path, worker_id: str) -> dict[str, Any] | None:
                     FROM release_automation_jobs AS prerequisite
                     WHERE prerequisite.novel_abbr=release_automation_jobs.novel_abbr
                       AND prerequisite.chapter_number=release_automation_jobs.chapter_number
-                      AND prerequisite.status!='verified'
+                      AND prerequisite.status NOT IN ('verified','cancelled')
                       AND (
                         (release_automation_jobs.stage='path_initiate' AND prerequisite.stage='inner_disciple')
                         OR (release_automation_jobs.stage='royal_road' AND prerequisite.stage IN ('inner_disciple','path_initiate'))
