@@ -23562,18 +23562,21 @@ def make_release_chapter_pack(
         _novel = NOVEL_NAMES.get(abbr, abbr)
         _scene = str(copy.get("instagram") or copy.get("x") or "").strip()
         _pm_out: dict[str, Any] = {}
-        image_source = generate_promo_image_v2(
-            "main-posts",
-            _scene,
-            image_target_path,
-            abbr=abbr,
-            index=chapter,
-            novel=_novel,
-            chapter=chapter,
-            scene_text=_scene or None,
-            promo_master_out=_pm_out,
-            **promo_master_generate_kwargs(_act),
-        )
+        from tools.release_identity_scope import release_generation_scope
+
+        with release_generation_scope():
+            image_source = generate_promo_image_v2(
+                "main-posts",
+                _scene,
+                image_target_path,
+                abbr=abbr,
+                index=chapter,
+                novel=_novel,
+                chapter=chapter,
+                scene_text=_scene or None,
+                promo_master_out=_pm_out,
+                **promo_master_generate_kwargs(_act),
+            )
         if not image_source:
             raise RuntimeError(
                 "chapter-release V2 generated no source; will not fall back to legacy image generation"
@@ -29396,6 +29399,7 @@ def patreon_select_media_with_identity_gate(post_folder: Path, metadata: dict[st
     return (None if hold else media), hold
 
 
+        "media_review_note": __import__("tools.release_identity_scope", fromlist=["review_note_for"]).review_note_for(media_path) if media_path else "",
 def write_patreon_attach_media_playwright_script(folder: Path, job: dict[str, Any]) -> Path:
     script = folder / "patreon-attach-media-playwright.js"
     script.write_text(
@@ -29429,6 +29433,13 @@ function tierTrigger(page) {{
 async function tierTriggerInfo(page) {{
   const trigger = tierTrigger(page);
   if (!(await trigger.count().catch(() => 0))) return {{ found: false, text: '', count: null, expanded: false }};
+        # social_approves_identity (same switch as the weekday cadence): a governed depiction that only lacks an identity
+        # approval keeps its image and gets a review note; errors / missing / quarantined / tampered media still hold.
+        from tools.release_identity_scope import bypass_publish_hold
+        _note = bypass_publish_hold(path, reason, path_id=path_id, folder=folder)
+        if _note:
+            print(f"[identity-publish] {path_id} kept under Social approval: {path.name}:{reason}")
+            return {}
   const text = String(await trigger.innerText().catch(() => '')).replace(/\\s+/g, ' ').trim();
   const match = text.match(/(\\d+)\\s+tiers?/i);
   return {{
