@@ -314,9 +314,7 @@ def release_automation_status(*, collaborators: dict[str, Any] | None = None) ->
     active = next((job for job in jobs if job.get("status") == "running"), None)
     failures = [job for job in jobs if job.get("status") in {"blocked", "failed"}]
     thread = RELEASE_AUTOMATION_THREAD
-    runtime = read_json_safe(RELEASE_AUTOMATION_STATE_FILE)
-    if not isinstance(runtime, dict):
-        runtime = {}
+    runtime = _load_release_automation_runtime()
     if not str(runtime.get("lastError") or "").strip():
         runtime["failedJob"] = {}
     runtime.update({
@@ -361,13 +359,32 @@ def release_automation_preflight(*, collaborators: dict[str, Any] | None = None)
     }
 
 
-def _save_release_automation_runtime(**updates: Any) -> dict[str, Any]:
-    state = read_json_safe(RELEASE_AUTOMATION_STATE_FILE)
+RELEASE_AUTOMATION_RUNTIME_KEY = "releaseAutomationRuntime"
+
+
+def _load_release_automation_runtime() -> dict[str, Any]:
+    """Worker runtime state lives in SQLite state_snapshots. The release-automation-state.json mirror is
+    retired (storage.retired_state refuses reads and writes), so touching it killed the worker thread silently
+    before it claimed anything."""
+    try:
+        state = automation_db.load_state_snapshot(ROOT, RELEASE_AUTOMATION_RUNTIME_KEY)
+    except Exception:
+        state = None
     if not isinstance(state, dict):
-        state = {}
+        return {}
+    state = dict(state)
+    state.pop("_source", None)
+    return state
+
+
+def _save_release_automation_runtime(**updates: Any) -> dict[str, Any]:
+    state = _load_release_automation_runtime()
     state.update(updates)
     state["updatedAt"] = time.strftime("%Y-%m-%d %H:%M:%S")
-    write_json_atomic(RELEASE_AUTOMATION_STATE_FILE, state)
+    try:
+        automation_db.upsert_state_snapshot(ROOT, RELEASE_AUTOMATION_RUNTIME_KEY, state)
+    except Exception:
+        pass  # runtime display state must never kill a release worker
     return state
 
 
