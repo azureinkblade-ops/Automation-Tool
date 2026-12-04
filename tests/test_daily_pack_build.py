@@ -568,14 +568,16 @@ def test_recover_does_not_use_failing_staging(env):
     stage = root / "daily-social" / "2026-12-08.staging-20261203-010000"
     write_pack(stage / "daily-social" / "2026-12-08", "2026-12-08", held=1, tag="bad")
     b, runner = make()
-    assert b.run(dates=["2026-12-08"]) == 0
+    assert b.run(dates=["2026-12-08"]) == 1  # RECOVERY_NO_VALID_CANDIDATE, even if the later build succeeds
     assert len(runner.calls) == 1
     assert stage.exists()  # left for diagnosis; too new to clean up
-    assert log(root)[-1]["recoveries"] == []
+    entry = log(root)[-1]
+    assert entry["reason"] == "RECOVERY_NO_VALID_CANDIDATE" and entry["exit"] == 1
+    assert entry["recoveries"][0]["result"] == "RECOVERY_NO_VALID_CANDIDATE"
     assert (root / "daily-social" / "2026-12-08" / "media" / "EN-still-src.png").read_bytes().startswith(b"png-v1")
 
 
-def test_recover_prefers_passing_staging_over_prev(env):
+def test_recover_prefers_passing_staging_over_unapproved_prev(env):
     root, _, make = env
     write_pack(root / "daily-social" / "2026-12-08-prev-20261203-010000", "2026-12-08", tag="old")
     stage = root / "daily-social" / "2026-12-08.staging-20261203-020000"
@@ -587,6 +589,84 @@ def test_recover_prefers_passing_staging_over_prev(env):
     assert not stage.exists()
     assert runner.calls == []
     assert log(root)[-1]["recoveries"][0]["result"] == "restored_from_staging"
+
+
+def test_recover_approved_prev_wins_over_passing_staging(env):
+    """A mid --force swap can leave an approved -prev- and a new passing staging pack; approval wins."""
+    root, _, make = env
+    prev = root / "daily-social" / "2026-12-08-prev-20261203-010000"
+    write_pack(prev, "2026-12-08", tag="approved-old")
+    approve_pack(prev, by="Ada")
+    stage = root / "daily-social" / "2026-12-08.staging-20261203-020000"
+    write_pack(stage / "daily-social" / "2026-12-08", "2026-12-08", tag="new")
+    b, runner = make()
+    assert b.run(dates=["2026-12-08"]) == 0
+    live = root / "daily-social" / "2026-12-08"
+    assert (live / "media" / "EN-still-src.png").read_bytes().startswith(b"png-approved-old")
+    assert (live / "APPROVED.json").is_file()
+    assert json.loads((live / "APPROVED.json").read_text())["by"] == "Ada"
+    assert not prev.exists()
+    assert stage.exists()  # staging was not used
+    assert runner.calls == []
+    rec = log(root)[-1]["recoveries"][0]
+    assert rec["result"] == "restored_from_approved_prev" and rec["from"] == prev.name
+    assert status(root)["approvedPacks"][0]["by"] == "Ada"
+
+
+def test_recover_approved_prev_sha_mismatch_loses_to_passing_staging(env):
+    root, _, make = env
+    prev = root / "daily-social" / "2026-12-08-prev-20261203-010000"
+    write_pack(prev, "2026-12-08", tag="approved-old")
+    approve_pack(prev, by="Ada")
+    manifest = json.loads((prev / "manifest.json").read_text())
+    manifest["sourceCommit"] = "changed"
+    (prev / "manifest.json").write_text(json.dumps(manifest))
+    stage = root / "daily-social" / "2026-12-08.staging-20261203-020000"
+    write_pack(stage / "daily-social" / "2026-12-08", "2026-12-08", tag="new")
+    b, runner = make()
+    assert b.run(dates=["2026-12-08"]) == 0
+    assert (root / "daily-social" / "2026-12-08" / "media" / "EN-still-src.png").read_bytes().startswith(b"png-new")
+    assert prev.is_dir() and (prev / "APPROVED.json").is_file()
+    assert not stage.exists()
+    assert runner.calls == []
+    assert log(root)[-1]["recoveries"][0]["result"] == "restored_from_staging"
+
+
+def test_recover_validates_before_restore_skips_failing_newer_prev(env):
+    root, _, make = env
+    older = root / "daily-social" / "2026-12-08-prev-20261201-010000"
+    newer = root / "daily-social" / "2026-12-08-prev-20261203-010000"
+    write_pack(older, "2026-12-08", tag="good")
+    write_pack(newer, "2026-12-08", held=1, tag="bad")
+    b, runner = make()
+    assert b.run(dates=["2026-12-08"]) == 0
+    live = root / "daily-social" / "2026-12-08"
+    assert (live / "media" / "EN-still-src.png").read_bytes().startswith(b"png-good")
+    assert not older.exists()
+    assert newer.is_dir()  # failing newer prev was not restored
+    assert runner.calls == []
+    rec = log(root)[-1]["recoveries"][0]
+    assert rec["result"] == "restored_from_prev" and rec["from"] == "2026-12-08-prev-20261201-010000"
+
+
+def test_recover_no_valid_candidate_restores_nothing_and_exits_nonzero(env):
+    root, _, make = env
+    prev = root / "daily-social" / "2026-12-08-prev-20261203-010000"
+    stage = root / "daily-social" / "2026-12-08.staging-20261203-020000"
+    write_pack(prev, "2026-12-08", held=1, tag="bad-prev")
+    write_pack(stage / "daily-social" / "2026-12-08", "2026-12-08", held=1, tag="bad-stage")
+    b, runner = make()
+    assert b.run(dates=["2026-12-08"]) == 1
+    assert prev.is_dir() and stage.is_dir()
+    assert not (root / "daily-social" / "2026-12-08" / "APPROVED.json").exists()
+    # a later build may still succeed, but the failed recovery is the run reason
+    assert len(runner.calls) == 1
+    assert (root / "daily-social" / "2026-12-08" / "media" / "EN-still-src.png").read_bytes().startswith(b"png-v1")
+    entry = log(root)[-1]
+    assert entry["reason"] == "RECOVERY_NO_VALID_CANDIDATE" and entry["exit"] == 1
+    rec = entry["recoveries"][0]
+    assert rec["result"] == "RECOVERY_NO_VALID_CANDIDATE" and rec["date"] == "2026-12-08"
+    assert status(root)["lastResult"] == "RECOVERY_NO_VALID_CANDIDATE"
 
 
 def test_recover_does_not_overwrite_live(env):
@@ -631,6 +711,7 @@ def test_cleanup_deletes_old_staging_only_and_spares_foreign_folders(env):
     (social / "2026-12-07-run160730").mkdir()
     (social / "copy-bank").mkdir()
     write_pack(social / "2026-12-07", "2026-12-07")
+    write_pack(social / "2026-12-08", "2026-12-08")  # live pack present so leftover staging is cleanup, not recovery
     b, _ = make()
     assert b.run(dates=["2026-12-09"]) == 0
     assert not old.exists() and recent.exists()

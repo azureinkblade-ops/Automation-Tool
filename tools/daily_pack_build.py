@@ -15,8 +15,9 @@ A pack with ``APPROVED.json`` (who, when, manifest sha) is never rebuilt or swap
 case the run logs ``approved_pack_failed_validation`` and exits non-zero. ``--approve DATE --by NAME`` and ``--unapprove DATE`` write or
 remove the marker and record the action in the status file.
 
-At startup, if ``<date>`` is missing, a finished staging pack that passed validation is restored (preferred), otherwise the newest
-``<date>-prev-<run>`` is restored, and the recovery is logged. Cleanup keeps the newest 2 ``-prev-`` folders per date and deletes staging
+At startup, if ``<date>`` is missing, recovery prefers a ``-prev-`` whose ``APPROVED.json`` manifest SHA still matches, then a finished
+staging pack that passed validation, then the newest ``-prev-`` that passes validation. Candidates are validated before they are restored.
+If none validate, nothing is restored, the run logs ``RECOVERY_NO_VALID_CANDIDATE``, and it exits non-zero. Cleanup keeps the newest 2 ``-prev-`` folders per date and deletes staging
 folders older than 3 days that never got swapped in. Live packs and any pack with ``APPROVED.json`` are never deleted.
 
 Layout: the runner writes ``<root>/daily-social/<date>``, so staging is ``daily-social/<date>.staging-<run>`` used as the runner's --root; the
@@ -655,7 +656,12 @@ class PackBuilder:
 
     # -- crash recovery and cleanup
     def recover_orphans(self) -> list[dict[str, Any]]:
-        """If a live date folder is missing, restore a finished passing staging pack, else the newest -prev-."""
+        """Restore a missing live date from a validated candidate, or log RECOVERY_NO_VALID_CANDIDATE.
+
+        Preference: a -prev- with APPROVED.json whose manifest SHA still matches; else a finished
+        staging pack that passed validation; else the newest -prev- that passes validation.
+        Nothing is moved until that check succeeds.
+        """
         actions: list[dict[str, Any]] = []
         if not self.social.is_dir():
             return actions
@@ -675,32 +681,51 @@ class PackBuilder:
             live = self.social / date
             if live.exists():
                 continue
-            staged_ok: list[Path] = []
-            for stage in stagings.get(date, []):
-                pack = stage / "daily-social" / date
-                if pack.is_dir() and validate_pack(pack, self.probe)["ok"]:
-                    staged_ok.append(stage)
-            staged_ok.sort(key=lambda p: (p.name, self._mtime(p)), reverse=True)
-            if staged_ok:
-                src = staged_ok[0]
-                pack = src / "daily-social" / date
-                try:
-                    os.replace(pack, live)
-                    shutil.rmtree(src, ignore_errors=True)
-                    actions.append({"date": date, "result": "restored_from_staging", "from": src.name})
-                except OSError as exc:
-                    actions.append({"date": date, "result": "restore_failed", "from": src.name, "error": str(exc)})
-                continue
-            candidates = sorted(prevs.get(date, []), key=lambda p: (p.name, self._mtime(p)), reverse=True)
-            if not candidates:
-                continue
-            src = candidates[0]
-            try:
-                os.replace(src, live)
-                actions.append({"date": date, "result": "restored_from_prev", "from": src.name})
-            except OSError as exc:
-                actions.append({"date": date, "result": "restore_failed", "from": src.name, "error": str(exc)})
+            action = self._recover_one_date(date, live, prevs.get(date, []), stagings.get(date, []))
+            if action:
+                actions.append(action)
         return actions
+
+    def _newest(self, folders: list[Path]) -> list[Path]:
+        return sorted(folders, key=lambda p: (p.name, self._mtime(p)), reverse=True)
+
+    def _approved_prev_sha_matches(self, pack: Path) -> bool:
+        approval = read_approval(pack)
+        if not approval or approval.get("invalid"):
+            return False
+        manifest = pack / "manifest.json"
+        if not manifest.is_file():
+            return False
+        return sha256_file(manifest).lower() == str(approval.get("manifestSha256") or "").lower()
+
+    def _restore_to_live(self, date: str, live: Path, src: Path, result: str, *, staging: bool = False) -> dict[str, Any]:
+        try:
+            if staging:
+                os.replace(src / "daily-social" / date, live)
+                shutil.rmtree(src, ignore_errors=True)
+            else:
+                os.replace(src, live)
+            return {"date": date, "result": result, "from": src.name}
+        except OSError as exc:
+            return {"date": date, "result": "restore_failed", "from": src.name, "error": str(exc)}
+
+    def _recover_one_date(self, date: str, live: Path, prev_folders: list[Path], stage_folders: list[Path]) -> dict[str, Any] | None:
+        approved = self._newest([p for p in prev_folders if self._approved_prev_sha_matches(p)])
+        if approved:
+            return self._restore_to_live(date, live, approved[0], "restored_from_approved_prev")
+        staged_ok = []
+        for stage in stage_folders:
+            pack = stage / "daily-social" / date
+            if pack.is_dir() and validate_pack(pack, self.probe)["ok"]:
+                staged_ok.append(stage)
+        staged_ok = self._newest(staged_ok)
+        if staged_ok:
+            return self._restore_to_live(date, live, staged_ok[0], "restored_from_staging", staging=True)
+        passing_prev = self._newest([p for p in prev_folders if validate_pack(p, self.probe)["ok"]])
+        if passing_prev:
+            return self._restore_to_live(date, live, passing_prev[0], "restored_from_prev")
+        return {"date": date, "result": "RECOVERY_NO_VALID_CANDIDATE",
+                "candidates": [p.name for p in self._newest(list(prev_folders) + list(stage_folders))]}
 
     def cleanup(self) -> list[dict[str, Any]]:
         """Keep the newest 2 -prev- folders per date; delete staging older than 3 days. Never delete live or approved packs."""
@@ -875,8 +900,11 @@ class PackBuilder:
                 _say(f"{date}: {res['result']} {res.get('reasons') or ''}")
             record["cleanup"] = self.cleanup()
             outcomes = {r["result"] for r in record["results"]}
+            recovery_results = {r.get("result") for r in record["recoveries"]}
             if "approved_pack_failed_validation" in outcomes:
                 code, reason = EXIT_FAILED, "APPROVED_PACK_FAILED_VALIDATION"
+            elif "RECOVERY_NO_VALID_CANDIDATE" in recovery_results:
+                code, reason = EXIT_FAILED, "RECOVERY_NO_VALID_CANDIDATE"
             elif "gpu_busy" in outcomes or "not_attempted" in outcomes:
                 code, reason = EXIT_GPU_BUSY, "GPU_BUSY"
             elif outcomes & {"partial", "failed"}:
