@@ -21055,6 +21055,9 @@ def update_release_status_from_live(abbr: str, chapter: int, result: dict[str, A
 
 
 def remember_release_dates(abbr: str, chapter: int, dates: dict[str, str], source: str = "schedule") -> dict[str, Any]:
+    # A live job's scheduled_for outranks any caller-supplied date (queue dates can be stale); never write a stale
+    # queue date over the reconciled release_status.
+    dates = apply_live_job_dates({"abbr": abbr, "chapter": chapter, **dict(dates or {})})
     status = load_release_status()
     key = f"{abbr.upper()}-{chapter}"
     entry = dict(status.get("chapters", {}).get(key, {}))
@@ -23031,7 +23034,53 @@ def load_chapter_release_queue() -> dict[str, Any]:
     data.setdefault("rotationIndex", 0)
     data.setdefault("assignments", [])
     data.setdefault("errors", [])
+    # The job's scheduled_for is the release date of record. Queue dates can lag behind re-dated jobs, and every
+    # due check / prepare / automate / upload path reads the queue, so resolve live-job dates here.
+    for item in data.get("assignments", []):
+        if isinstance(item, dict):
+            apply_live_job_dates(item)
     return data
+
+
+_LIVE_JOB_DATE_FIELDS = (
+    ("inner_disciple", "innerDiscipleDate"),
+    ("path_initiate", "pathInitiateDate"),
+    ("royal_road", "royalRoadDate"),
+)
+_LIVE_JOB_DATES_CACHE: dict[str, Any] = {"at": 0.0, "map": None}
+
+
+def live_release_job_dates(max_age: float = 2.0) -> dict[tuple[str, int, str], str]:
+    """{(ABBR, chapter, stage): scheduled_for} for live release jobs (pending/retrying/running/prepared/verified).
+
+    Cancelled/blocked/failed jobs are not live. Short cache so queue polls do not hit SQLite per assignment."""
+    now = time.monotonic()
+    cached = _LIVE_JOB_DATES_CACHE.get("map")
+    if cached is not None and max_age and now - float(_LIVE_JOB_DATES_CACHE.get("at") or 0.0) < max_age:
+        return cached
+    try:
+        fresh = automation_db.live_release_job_dates(ROOT)
+    except Exception:
+        return cached or {}
+    _LIVE_JOB_DATES_CACHE.update({"at": now, "map": fresh})
+    return fresh
+
+
+def apply_live_job_dates(item: dict[str, Any]) -> dict[str, Any]:
+    """Overwrite an assignment's stage dates (in place) with the live job's scheduled_for; queue date only when no live job."""
+    try:
+        abbr = story_key(str(item.get("abbr") or "")).upper()
+        chapter = int(item.get("chapter") or 0)
+    except (TypeError, ValueError):
+        return item
+    if not abbr or chapter <= 0:
+        return item
+    live = live_release_job_dates()
+    for stage, field in _LIVE_JOB_DATE_FIELDS:
+        day = live.get((abbr, chapter, stage))
+        if day and item.get(field) != day:
+            item[field] = day
+    return item
 
 
 def save_chapter_release_queue(data: dict[str, Any]) -> None:
@@ -23322,6 +23371,7 @@ def ensure_chapter_release_queue(days_ahead: int = 90) -> dict[str, Any]:
 
 
 def release_queue_assignment_status(item: dict[str, Any]) -> dict[str, Any]:
+    item = apply_live_job_dates(dict(item))
     abbr = story_key(str(item.get("abbr") or ""))
     chapter = int(item.get("chapter") or 0)
     ledger = chapter_ledger_entry(abbr, chapter)
@@ -24326,6 +24376,7 @@ def prepare_chapter_release_stage(assignment_key: str, stage: str) -> dict[str, 
     assignment = next((item for item in queue.get("assignments", []) if str(item.get("key") or "") == str(assignment_key)), None)
     if not assignment:
         raise RuntimeError("Release queue assignment was not found.")
+    assignment = apply_live_job_dates(dict(assignment))
     abbr = story_key(str(assignment.get("abbr") or ""))
     chapter = int(assignment.get("chapter") or 0)
     dates = {
@@ -24402,6 +24453,7 @@ def release_stage_folder(abbr: str, chapter: int, stage: str, ledger: dict[str, 
 
 
 def release_stage_completion_gate(assignment: dict[str, Any], stage: str) -> dict[str, Any]:
+    assignment = apply_live_job_dates(dict(assignment))
     abbr = story_key(str(assignment.get("abbr") or ""))
     chapter = int(assignment.get("chapter") or 0)
     ledger = chapter_ledger_entry(abbr, chapter)
@@ -25339,6 +25391,7 @@ def upload_chapter_review_tabs(
     assignment = next((item for item in queue.get("assignments", []) if str(item.get("key") or "") == str(assignment_key)), None)
     if not assignment:
         raise RuntimeError("Release queue assignment was not found.")
+    assignment = apply_live_job_dates(dict(assignment))
     abbr = story_key(str(assignment.get("abbr") or ""))
     chapter = int(assignment.get("chapter") or 0)
     requested_stages = {

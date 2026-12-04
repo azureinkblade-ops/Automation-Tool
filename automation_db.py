@@ -2713,6 +2713,34 @@ def enqueue_release_jobs(root: Path, jobs: list[dict[str, Any]], *, status: str 
     return {"inserted": inserted, "existing": existing}
 
 
+LIVE_RELEASE_JOB_STATUSES = ("pending", "retrying", "running", "prepared", "verified")
+
+
+def live_release_job_dates(root: Path) -> dict[tuple[str, int, str], str]:
+    """{(ABBR, chapter, stage): 'YYYY-MM-DD'} for every live job (pending/retrying/running/prepared/verified).
+
+    Cancelled, blocked and failed rows are never live. A chapter+stage has at most one live job; if data ever
+    holds two, an active (not yet verified) job wins over a verified one. Read-only.
+    """
+    init_db(root)
+    with _LOCK:
+        with connect(root) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT novel_abbr, chapter_number, stage, scheduled_for FROM release_automation_jobs
+                WHERE status IN ({','.join('?' for _ in LIVE_RELEASE_JOB_STATUSES)})
+                ORDER BY CASE WHEN status='verified' THEN 0 ELSE 1 END, updated_at
+                """,
+                list(LIVE_RELEASE_JOB_STATUSES),
+            ).fetchall()
+    out: dict[tuple[str, int, str], str] = {}
+    for row in rows:
+        day = str(row["scheduled_for"] or "").strip()[:10]
+        if day:
+            out[(str(row["novel_abbr"]).strip().upper(), int(row["chapter_number"]), str(row["stage"]))] = day
+    return out
+
+
 def list_release_jobs(root: Path, statuses: list[str] | None = None, limit: int = 500) -> list[dict[str, Any]]:
     init_db(root)
     normalized = [str(item or "").strip().lower() for item in (statuses or []) if str(item or "").strip().lower() in RELEASE_JOB_STATUSES]
