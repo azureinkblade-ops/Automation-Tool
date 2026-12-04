@@ -32,6 +32,7 @@ fails closed (no V1 / provider fallback).
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -185,6 +186,10 @@ class V2LoraKeyNotLoaded(V2WorkflowFailure):
     """ComfyUI reported LoRA keys it could not load; the output would not carry the LoRA. Fails the render."""
 
 
+class V2ComfyUILogMissing(V2WorkflowFailure):
+    """No ComfyUI log could be found to verify the LoRA loaded. Fails the render, fail closed."""
+
+
 def find_lora_key_not_loaded(*sources: Any) -> List[str]:
     """Return every line (ANSI colour codes stripped) that contains 'lora key not loaded' (case-insensitive).
 
@@ -239,6 +244,14 @@ def resolve_comfyui_log_path(explicit: Any = None) -> Optional[Path]:
     chosen = explicit or os.environ.get(COMFYUI_LOG_PATH_ENV)
     if chosen:
         return Path(str(chosen))
+    pointer = COMFYUI_LOG_DIR_DEFAULT / "comfyui.current.err.log.path"
+    try:
+        if pointer.is_file():
+            text = pointer.read_text(encoding="utf-8").strip()
+            if text and Path(text).is_file():
+                return Path(text)
+    except OSError:
+        pass
     try:
         candidates = sorted(COMFYUI_LOG_DIR_DEFAULT.glob("comfyui-*.err.log"), key=lambda p: p.stat().st_mtime)
     except OSError:
@@ -443,20 +456,27 @@ class HttpComfyUIExecutionClient:
         self._explicit_log_path = log_path
         self._log_marks: Dict[str, tuple] = {}  # prompt_id -> (log path, byte offset before submission)
 
-    def _log_mark(self) -> Optional[tuple]:
+    def _log_mark(self) -> tuple:
         path = resolve_comfyui_log_path(self._explicit_log_path)
         if path is None:
-            return None
+            raise V2ComfyUILogMissing(
+                "no ComfyUI log was found to verify the LoRA loaded (looked at an explicit path, "
+                "$COMFYUI_LOG_PATH, the current-log pointer, and comfyui-*.err.log in the launcher log dir). "
+                "The render is rejected (fail closed)."
+            )
         try:
             return (path, path.stat().st_size)
-        except OSError:
-            # an explicitly configured log that cannot be stat'ed cannot be verified later: remember that
-            return (path, None) if (self._explicit_log_path or os.environ.get(COMFYUI_LOG_PATH_ENV)) else None
+        except OSError as exc:
+            raise V2ComfyUILogMissing(
+                f"cannot stat the ComfyUI log {path} to verify the LoRA loaded: {exc} (fail closed)"
+            ) from exc
 
     def _log_text_since(self, prompt_id: str) -> str:
         mark = self._log_marks.get(prompt_id)
         if not mark:
-            return ""
+            raise V2ComfyUILogMissing(
+                f"no ComfyUI log was recorded for prompt {prompt_id}; the LoRA load cannot be verified (fail closed)"
+            )
         path, offset = mark
         try:
             with open(path, "rb") as handle:
@@ -1060,7 +1080,15 @@ def execute_v2(
     # 6. Wait + retrieve + validate (failures here are POST_SUBMIT_KNOWN/UNKNOWN;
     #    never automatically resubmitted).
     try:
-        client.wait_for_completion(prompt_id)
+        wait = client.wait_for_completion
+        try:
+            params = inspect.signature(wait).parameters
+            if "max_seconds" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                wait(prompt_id, max_seconds=ctx.max_poll_seconds)
+            else:
+                wait(prompt_id)
+        except (TypeError, ValueError):
+            wait(prompt_id)
         image_bytes = client.retrieve_output(prompt_id)
         validate_output_image(image_bytes)
         target_path.parent.mkdir(parents=True, exist_ok=True)

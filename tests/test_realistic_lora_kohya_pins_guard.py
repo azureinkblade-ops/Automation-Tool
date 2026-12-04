@@ -130,3 +130,12 @@ def test_log_path_resolution_prefers_explicit_then_env(tmp_path, monkeypatch):
     monkeypatch.setenv(ex.COMFYUI_LOG_PATH_ENV, str(tmp_path / "env.log"))
     assert ex.resolve_comfyui_log_path() == tmp_path / "env.log"
     assert ex.resolve_comfyui_log_path(tmp_path / "x.log") == tmp_path / "x.log"
+
+def test_cinematic_promo_identity_uses_the_kohya_path_and_sha():
+    import tools.image_pipeline_v2_profiles as profiles
+    assert profiles.CINEMATIC_PROMO_LORA_RELATIVE.endswith("realistic_posts.kohya.safetensors")
+    assert "pytorch_lora_weights" not in profiles.CINEMATIC_PROMO_LORA_RELATIVE
+    assert profiles.CINEMATIC_PROMO_LORA_SHA256 == REAL_SHA
+    ident = profiles.cinematic_promo_identity()
+    assert ident["sha256"] == REAL_SHA
+    assert ident["lora_relative"] == profiles.CINEMATIC_PROMO_LORA_RELATIVE

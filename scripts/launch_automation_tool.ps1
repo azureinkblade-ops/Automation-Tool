@@ -156,6 +156,18 @@ $appProcess = $null
 if (-not $reuseApp) {
   Write-Host ("Starting app on port {0}..." -f $Port) -ForegroundColor Green
   $env:AUTOMATION_TOOL_PORT = "$Port"
+  $comfyLogDir = "C:\Users\David\ComfyUI-Launch\logs"
+  if (-not $env:COMFYUI_LOG_PATH -or -not (Test-Path -LiteralPath $env:COMFYUI_LOG_PATH)) {
+    $latestErr = Get-ChildItem -LiteralPath $comfyLogDir -Filter "comfyui-*.err.log" -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+    if ($latestErr) {
+      $env:COMFYUI_LOG_PATH = $latestErr.FullName
+    }
+  }
+  if ($env:COMFYUI_LOG_PATH) {
+    Write-Host ("COMFYUI_LOG_PATH: {0}" -f $env:COMFYUI_LOG_PATH)
+  } else {
+    Write-Host "WARNING: no comfyui-*.err.log found; V2 renders will fail closed until ComfyUI is logging." -ForegroundColor Yellow
+  }
   if ($ChosenPython -eq "py") {
     $appProcess = Start-Process -FilePath "py" -ArgumentList @("`"$AppPy`"") -PassThru -WindowStyle Hidden
   } else {

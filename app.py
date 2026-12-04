@@ -24379,6 +24379,26 @@ def prepare_chapter_release_stage(assignment_key: str, stage: str) -> dict[str, 
     assignment = apply_live_job_dates(dict(assignment))
     abbr = story_key(str(assignment.get("abbr") or ""))
     chapter = int(assignment.get("chapter") or 0)
+    posted_flag, prepared_flag = {
+        "inner_disciple": ("innerPosted", "innerPrepared"),
+        "path_initiate": ("pathPosted", "pathPrepared"),
+        "royal_road": ("royalRoadPosted", "royalRoadPrepared"),
+    }[stage]
+    stage_status = release_queue_assignment_status(assignment)
+    if stage_status.get(posted_flag) or stage_status.get(prepared_flag):
+        # Already prepared or posted: do not open a second Patreon/RR draft (Prepare Due must be idempotent).
+        return {
+            "stage": stage,
+            "assignment": stage_status,
+            "skipped": True,
+            "alreadyPrepared": True,
+            "folder": str(release_stage_folder(abbr, chapter, stage, stage_status.get("ledger") if isinstance(stage_status.get("ledger"), dict) else None)),
+            "queue": chapter_release_upload_queue_status(refresh=False),
+            "message": (
+                f"{NOVEL_NAMES.get(abbr, abbr)} Chapter {chapter} {stage} is already prepared. "
+                "No new draft was opened."
+            ),
+        }
     dates = {
         "innerDiscipleDate": str(assignment.get("innerDiscipleDate") or ""),
         "pathInitiateDate": str(assignment.get("pathInitiateDate") or ""),

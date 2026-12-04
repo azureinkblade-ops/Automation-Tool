@@ -1,5 +1,4 @@
 """Main Posts LoRA pins match the Realistic kohya pins; its V2 execution path uses the fail-closed 'lora key not loaded' guard. No GPU."""
-import inspect
 import hashlib
 from pathlib import Path
 
@@ -77,24 +76,31 @@ def test_main_posts_workflow_binds_the_kohya_lora_name(monkeypatch):
     assert lora_name == expected
     assert "pytorch_lora_weights" not in lora_name
 
+def test_main_posts_materializer_uses_the_guarded_http_client(tmp_path, monkeypatch):
+    """app.generate_promo_image_v2 -> materialize_v2_promo -> execute_v2 -> HttpComfyUIExecutionClient.
 
-def test_main_posts_materializer_uses_the_guarded_http_client(monkeypatch):
-    """app.generate_promo_image_v2 -> materialize_v2_promo -> HttpComfyUIExecutionClient.wait_for_completion."""
-    captured = {}
+    Exercises the real call path with a fake HTTP client (no GPU). A history entry that contains
+    'lora key not loaded' must fail the render.
+    """
+    log = tmp_path / "comfyui-test.err.log"
+    log.write_text("got prompt\n", encoding="utf-8")
+    client = ex.HttpComfyUIExecutionClient(log_path=log)
+    monkeypatch.setattr(client, "_post", lambda path, payload, **kw: ({"prompt_id": "P-main"}, 200))
+    warning = "[WARNING] lora key not loaded: unet.example.weight"
+    history = {
+        "P-main": {
+            "outputs": {"9": {"images": [{"filename": "a.png"}]}},
+            "status": {"messages": [["note", {"text": warning}]]},
+        }
+    }
+    monkeypatch.setattr(client, "_get", lambda path: history)
 
-    def fake_execute(profile, resolution, target_path, *, client, **kwargs):
-        captured["client"] = client
-        captured["profile"] = profile
-        return "ok"
+    class _Res:
+        workflow = {"1": {}}
+        provenance = {"pipeline": "main_posts"}
 
-    monkeypatch.setattr("tools.v2_promo_materializer.execute_v2", fake_execute)
-    result = materialize_v2_promo("main_posts", {"nodes": {}}, Path("unused.png"))
-    assert result == "ok" and captured["profile"] == "main_posts"
-    assert isinstance(captured["client"], ex.HttpComfyUIExecutionClient)
-    source = inspect.getsource(type(captured["client"]).wait_for_completion)
-    assert "assert_lora_keys_loaded" in source
-    # the same client also fails closed on a sample log line, with no GPU
-    hits = ex.find_lora_key_not_loaded("[WARNING] lora key not loaded: unet.example.weight")
-    assert hits
-    with pytest.raises(ex.V2LoraKeyNotLoaded):
-        ex.assert_lora_keys_loaded("prompt-main-posts", hits[0])
+    monkeypatch.setattr(ex, "_DEFAULT_REGISTRY", ex.V2ExecutionRegistry())
+    result = materialize_v2_promo("main_posts", _Res(), tmp_path / "out.png", client=client)
+    assert result.status == "failed"
+    assert result.error_type == "V2LoraKeyNotLoaded"
+    assert "lora key not loaded" in (result.primary_error or "")
