@@ -191,6 +191,84 @@ class V2ComfyUILogMissing(V2WorkflowFailure):
     """No ComfyUI log could be found to verify the LoRA loaded. Fails the render, fail closed."""
 
 
+class V2ComfyUILogUnproven(V2WorkflowFailure):
+    """The ComfyUI log slice after submit has no proof it belongs to this render. Fails closed."""
+
+
+# Real ComfyUI 0.43.1 err-log phrases, ANSI-stripped:
+#   "[INFO] got prompt"
+#   "[INFO] Prompt executed in 26.06 seconds"
+# Those lines do not include the prompt id in the logs under ComfyUI-Launch\logs.
+GOT_PROMPT_NEEDLE = "got prompt"
+PROMPT_EXECUTED_NEEDLE = "prompt executed"
+_PROMPT_UUID_RE = re.compile(
+    r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
+    re.I,
+)
+
+V2_LOG_FLUSH_WAIT_SECONDS_DEFAULT = 3.0
+V2_LOG_FLUSH_WAIT_SECONDS_ENV = "V2_LOG_FLUSH_WAIT_SECONDS"
+
+
+def resolve_v2_log_flush_wait_seconds(explicit: Any = None) -> float:
+    """Extra seconds to wait for 'got prompt' / 'Prompt executed' to flush after the history shows outputs.
+
+    0 is allowed (no extra wait). Invalid, negative, NaN or infinite values fall back to the 3s default.
+    """
+    seconds: Any
+    if explicit is not None:
+        seconds = explicit
+    else:
+        raw = os.environ.get(V2_LOG_FLUSH_WAIT_SECONDS_ENV)
+        if raw is None or str(raw).strip() == "":
+            return V2_LOG_FLUSH_WAIT_SECONDS_DEFAULT
+        seconds = raw
+    try:
+        value = float(seconds)
+    except (TypeError, ValueError):
+        return V2_LOG_FLUSH_WAIT_SECONDS_DEFAULT
+    if value != value or value in (float("inf"), float("-inf")) or value < 0:
+        return V2_LOG_FLUSH_WAIT_SECONDS_DEFAULT
+    return value
+
+
+def _stripped_source_lines(*sources: Any) -> List[str]:
+    lines: List[str] = []
+    for source in sources:
+        if source is None:
+            continue
+        text = source if isinstance(source, str) else json.dumps(source, ensure_ascii=False, default=str)
+        text = _ANSI_RE.sub("", text)
+        for line in re.split(r"\r?\n|\\n", text):
+            stripped = line.strip()
+            if stripped:
+                lines.append(stripped)
+    return lines
+
+
+def find_render_log_proof(prompt_id: str, *sources: Any) -> List[str]:
+    """Return 'got prompt' / 'Prompt executed' lines that can belong to this prompt.
+
+    Real ComfyUI 0.43.1 logs do not include the prompt id on these lines; any such line in the
+    post-submit slice is then proof the slice belongs to this render. If a line does name a
+    prompt id (a UUID, or the literal prompt_id), it counts only when it matches this prompt.
+    """
+    pid = str(prompt_id or "").strip()
+    proofs: List[str] = []
+    for line in _stripped_source_lines(*sources):
+        lower = line.lower()
+        if GOT_PROMPT_NEEDLE not in lower and PROMPT_EXECUTED_NEEDLE not in lower:
+            continue
+        if pid and pid in line:
+            proofs.append(line)
+            continue
+        named = _PROMPT_UUID_RE.findall(line)
+        if named and (not pid or pid not in named):
+            continue
+        proofs.append(line)
+    return proofs
+
+
 def find_lora_key_not_loaded(*sources: Any) -> List[str]:
     """Return every line (ANSI colour codes stripped) that contains 'lora key not loaded' (case-insensitive).
 
@@ -214,6 +292,13 @@ def assert_lora_keys_loaded(prompt_id: str, *sources: Any) -> None:
         raise V2LoraKeyNotLoaded(
             f"ComfyUI reported {len(hits)} 'lora key not loaded' line(s) for prompt {prompt_id}; the LoRA was not "
             f"applied, so the render is rejected (fail closed). First: {hits[0][:200]}"
+        )
+    proofs = find_render_log_proof(prompt_id, *sources)
+    if not proofs:
+        raise V2ComfyUILogUnproven(
+            f"ComfyUI log slice after submit for prompt {prompt_id} has no 'got prompt' or "
+            f"'Prompt executed' line; the log may be stale or belong to another ComfyUI process, "
+            f"so the LoRA load cannot be verified (fail closed)."
         )
 
 
@@ -597,9 +682,17 @@ class HttpComfyUIExecutionClient:
                 if status == "error":
                     raise V2WorkflowFailure(f"ComfyUI workflow error for {prompt_id}")
                 if "outputs" in entry:
-                    # fail closed: a LoRA whose keys did not load means the image was rendered without it
-                    assert_lora_keys_loaded(prompt_id, entry, history, self._log_text_since(prompt_id))
-                    return
+                    # fail closed: a LoRA whose keys did not load means the image was rendered without it.
+                    # After completion, retry briefly so 'got prompt' / 'Prompt executed' can flush to the log.
+                    flush_deadline = time.time() + resolve_v2_log_flush_wait_seconds()
+                    while True:
+                        try:
+                            assert_lora_keys_loaded(prompt_id, entry, history, self._log_text_since(prompt_id))
+                            return
+                        except V2ComfyUILogUnproven:
+                            if time.time() >= flush_deadline:
+                                raise
+                            time.sleep(poll_interval)
             time.sleep(poll_interval)
         raise V2ExecutionTimeout(f"ComfyUI generation timed out for {prompt_id}")
 

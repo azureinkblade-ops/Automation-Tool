@@ -175,7 +175,9 @@ class RealClientStrictEndpointTests(unittest.TestCase):
     def _submit(self, status: int, body: bytes):
         transport = FakeComfyTransport({"/prompt": (status, body)})
         with mock.patch("urllib.request.urlopen", transport):
-            return HttpComfyUIExecutionClient().submit_workflow({"prompt": {"a": 1}})
+            log = Path(tempfile.mkdtemp()) / "comfyui-test.err.log"
+            log.write_text("", encoding="utf-8")
+            return HttpComfyUIExecutionClient(log_path=log).submit_workflow({"prompt": {"a": 1}})
 
     def test_strict_endpoint_rejects_empty_body(self):
         with self.assertRaises(V2SubmissionFailure):
@@ -259,12 +261,33 @@ class RealClientFinalizeCleanupTests(unittest.TestCase):
 # --------------------------------------------------------------------------- #
 
 
+class _ProvenLogClient(HttpComfyUIExecutionClient):
+    """Test double: after /prompt, append real ComfyUI 0.43.1 proof lines past the log mark."""
+
+    def submit_workflow(self, workflow):
+        prompt_id = super().submit_workflow(workflow)
+        mark = self._log_marks.get(prompt_id)
+        if mark:
+            path, _offset = mark
+            got = chr(27) + '[32m[INFO]' + chr(27) + '[0m got prompt\n'
+            executed = (
+                chr(27) + '[32m[INFO]' + chr(27) + '[0m '
+                + chr(27) + '[32mPrompt executed in 0.01 seconds' + chr(27) + '[0m\n'
+            )
+            with open(path, 'a', encoding='utf-8') as handle:
+                handle.write(got)
+                handle.write(executed)
+        return prompt_id
+
+
 class RealClientTaskScopedContractTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
-        self.target = self.tmp / "out.png"
+        self.target = self.tmp / 'out.png'
         self.reg = V2ExecutionRegistry()
-        self.single_client = HttpComfyUIExecutionClient()
+        log = self.tmp / 'comfyui-test.err.log'
+        log.write_text('', encoding='utf-8')
+        self.single_client = _ProvenLogClient(log_path=log)
 
     def _run_execute(self, cleanup_mode, *, gpu=None):
         routes = _execute_routes(free_body=b"")
