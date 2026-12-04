@@ -374,32 +374,80 @@ def generate_cadence_still(
     return target
 
 
+_COMFY_DOWN_MARKERS = ("unreachable", "comfy_not_ready", "comfy_start", "comfy_restart", "connection refused", "comfytransportunavailable")
+
+
+def _comfy_unreachable(reason: Any) -> bool:
+    text = str(reason or "").lower()
+    return any(marker in text for marker in _COMFY_DOWN_MARKERS)
+
+
 @dataclass
 class CadenceClipAdapter:
-    """Map produce_chapter_clip (603cbeb Wan chain) onto ClipResult."""
+    """Map produce_chapter_clip (603cbeb Wan chain) onto ClipResult.
+
+    Cadence is Wan only: the SVD fallback is switched off (``svd_fallback=False``) unless CHAPTER_VIDEO_BACKEND=svd_xt_1_1 is set
+    explicitly (that opt-in still produces an SVD-only clip, which stays held for Social).  When Wan reports ComfyUI unreachable the
+    adapter waits for /system_stats and retries once.  When Wan really fails the result carries no clip and a ``CLIP_MISSING:...``
+    hold reason; the runner keeps the item's 720x1280 still attached so Social can post the still instead."""
 
     store_root: Path
     produce: Callable[..., Any] | None = None
+    wait_ready: Callable[[], bool] | None = None
+    cfg: Any = None
+
+    def _config(self):
+        from dataclasses import replace as _replace
+        from tools.chapter_video_wiring import ChapterVideoConfig
+        from tools import i2v_backend_registry as reg
+
+        cfg = self.cfg or ChapterVideoConfig.from_env()
+        if cfg.backend == reg.BACKEND_ID_WAN_22:
+            cfg = _replace(cfg, svd_fallback=False)
+        return cfg
+
+    def _wait(self) -> bool:
+        waiter = self.wait_ready
+        if waiter is None:
+            from tools.weekday_cadence_media import wait_for_comfy_stats as waiter
+        try:
+            return bool(waiter())
+        except Exception:
+            return False
 
     def __call__(self, still: Path, *, novel: str = "", chapter: int | None = None, **_kwargs: Any):
+        from tools.weekday_cadence_config import HOLD_CLIP_MISSING
         from tools.weekday_cadence_posts import ClipResult
 
         produce = self.produce
         if produce is None:
             from tools.chapter_video_wiring import produce_chapter_clip as produce
-        result = produce(
-            still,
-            workflow_id=f"cadence-{novel}-{chapter}",
-            store_root=self.store_root,
-            still_approved=True,
-            source_character_intent="INTENT_NO",
-        )
+        cfg = self._config()
+
+        def _run(suffix: str = ""):
+            return produce(
+                still,
+                workflow_id=f"cadence-{novel}-{chapter}{suffix}",
+                store_root=self.store_root,
+                still_approved=True,
+                source_character_intent="INTENT_NO",
+                cfg=cfg,
+            )
+
+        result = _run()
+        if str(getattr(result, "outcome", "") or "") != "SOCIAL_READY" and _comfy_unreachable(getattr(result, "hold_reason", "")):
+            if self._wait():
+                result = _run("-wan-retry")
         path = getattr(result, "asset_path", None)
+        outcome = str(getattr(result, "outcome", "") or "MEDIA_HOLD")
+        hold_reason = getattr(result, "hold_reason", None)
+        if outcome != "SOCIAL_READY" and not path:
+            hold_reason = f"{HOLD_CLIP_MISSING}:WAN_FAILED:{str(hold_reason or 'no clip produced')[:300]}"
         return ClipResult(
-            outcome=str(getattr(result, "outcome", "") or "MEDIA_HOLD"),
+            outcome=outcome,
             backend=getattr(result, "backend_used", None),
             social_hold=bool(getattr(result, "social_hold", False)),
-            hold_reason=getattr(result, "hold_reason", None),
+            hold_reason=hold_reason,
             frame_count=int(getattr(result, "frame_count", 0) or 0),
             duration_seconds=float(getattr(result, "duration_seconds", 0) or 0),
             width=int(getattr(result, "width", 0) or 0),

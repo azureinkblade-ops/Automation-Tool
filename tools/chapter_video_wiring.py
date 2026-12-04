@@ -178,6 +178,8 @@ class ChapterVideoConfig:
     stop_comfy_after: bool = True
     idle_restart: bool = True
     step_timeout_s: float = DEFAULT_STEP_TIMEOUT_S
+    # False: Wan only, no SVD fallback (weekday cadence: SVD 1.1's community licence, and Social never posts SVD clips).
+    svd_fallback: bool = True
     problems: Tuple[str, ...] = ()
 
     @property
@@ -188,6 +190,8 @@ class ChapterVideoConfig:
     def backend_order(self) -> List[str]:
         """Wan -> SVD fallback; SVD-only when SVD is the chosen backend."""
         if self.backend == reg.BACKEND_ID_WAN_22:
+            if not self.svd_fallback:
+                return [reg.BACKEND_ID_WAN_22]
             return [reg.BACKEND_ID_WAN_22, reg.BACKEND_ID_SVD_XT_1_1]
         if self.backend == reg.BACKEND_ID_SVD_XT_1_1:
             return [reg.BACKEND_ID_SVD_XT_1_1]

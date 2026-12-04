@@ -38,6 +38,7 @@ from tools.weekday_cadence_bank_days import effective_numbered_bank_days
 from tools.weekday_cadence_captions import captions_for_novel, load_copy_bank, load_copy_banks
 from tools.weekday_cadence_config import (
     COPY_BANK_RELATIVE,
+    HOLD_CLIP_MISSING,
     HOLD_GRAY_LOOK_UNDECIDED,
     HOLD_MEDIA_REQUIRED,
     HOLD_NO_STILL,
@@ -114,6 +115,7 @@ def attach_media(
     share_still: bool,
     stills_by_chapter: Mapping[tuple[str, int], Path] | None = None,
     clips_by_chapter: Mapping[tuple[str, int], Path] | None = None,
+    tiktok_stills_by_chapter: Mapping[tuple[str, int], Path] | None = None,
 ) -> None:
     used: set[str] = set()
     copied: dict[Path, str] = {}
@@ -139,9 +141,14 @@ def attach_media(
                 item.media = [relative]
         elif item.platform == "tiktok":
             source = _media_for_item(item, clips_by_chapter, clips)
+            role = "tiktok"
+            if source is None and str(item.hold_reason or "").startswith(HOLD_CLIP_MISSING):
+                # No clip (Wan failed / ComfyUI unreachable): keep the native 720x1280 still so Social can post the still.
+                source = _media_for_item(item, tiktok_stills_by_chapter, {})
+                role = "tiktok-still"
             if source is None:
                 continue
-            relative = _copy(source, novel=item.novel, role="tiktok")
+            relative = _copy(source, novel=item.novel, role=role)
             if relative:
                 item.media = [relative]
 
@@ -338,13 +345,16 @@ def run_cadence(
 
             produce_clip = CadenceClipAdapter(store_root=work_dir)
 
+        wait_comfy = None
         if production_still and ensure_comfy is None:
             from tools.weekday_cadence_media import (
                 ensure_cadence_comfy,
                 stop_cadence_comfy_if_started,
+                wait_for_comfy_stats,
             )
 
             ensure_comfy = ensure_cadence_comfy
+            wait_comfy = wait_for_comfy_stats
             if stop_comfy is None:
                 stop_comfy = stop_cadence_comfy_if_started
 
@@ -370,6 +380,7 @@ def run_cadence(
             acquire_lease=gpu_lease is not None or (not dry_run and produce_clip is not None and gpu_lease is not None),
             ensure_comfy=None if dry_run else ensure_comfy,
             stop_comfy=None if dry_run else stop_comfy,
+            wait_comfy=None if dry_run else wait_comfy,
         )
         stills.update(prepared.stills)
         clips.update(prepared.clips)
@@ -444,6 +455,7 @@ def run_cadence(
         share_still=config.share_still_across_static,
         stills_by_chapter=stills_by_chapter,
         clips_by_chapter=clips_by_chapter,
+        tiktok_stills_by_chapter=tiktok_stills,
     )
     apply_media_required_holds(planned)
     media_preflight = None

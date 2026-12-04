@@ -38,6 +38,7 @@ from tools.weekday_cadence_config import (
     DEPICTION_GOVERNED,
     DEPICTION_NOT_GOVERNED,
     DEPICTION_UNKNOWN,
+    HOLD_CLIP_MISSING,
     HOLD_GRAY_LOOK_UNDECIDED,
     IDENTITY_CHARACTERS,
     WAN_BACKEND,
@@ -410,6 +411,34 @@ def cadence_comfy_health_ok(port: int = COMFYUI_PORT, timeout: float = 2.0) -> b
         return False
 
 
+COMFY_STATS_WAIT_S = 120.0
+
+
+def wait_for_comfy_stats(
+    port: int = COMFYUI_PORT,
+    timeout: float = COMFY_STATS_WAIT_S,
+    interval: float = 2.0,
+    *,
+    health: Callable[[], bool] | None = None,
+    sleep: Callable[[float], Any] | None = None,
+    clock: Callable[[], float] | None = None,
+) -> bool:
+    """Poll ComfyUI's /system_stats until it answers (True) or ``timeout`` seconds pass (False).
+
+    The launcher can report READY (port open) a little before the HTTP server answers; the first Wan submit then failed with
+    "comfy unreachable".  Called after the runner starts ComfyUI and before the first clip."""
+    probe = health or (lambda: cadence_comfy_health_ok(port))
+    nap = sleep or time.sleep
+    now = clock or time.monotonic
+    deadline = now() + max(0.0, float(timeout))
+    while True:
+        if probe():
+            return True
+        if now() >= deadline:
+            return False
+        nap(max(0.0, float(interval)))
+
+
 def run_cadence_comfy_start(
     args: Sequence[str],
     timeout: float,
@@ -765,6 +794,7 @@ def prepare_media(
     acquire_lease: bool = True,
     ensure_comfy: Callable[..., Any] | None = None,
     stop_comfy: Callable[..., Any] | None = None,
+    wait_comfy: Callable[[], bool] | None = None,
 ) -> MediaPreparation:
     """Resolve or (optionally) generate per-novel stills and Wan clips.
 
@@ -953,6 +983,16 @@ def prepare_media(
                 # TikTok-only failures do not write generation_holds (that map
                 # also flags the FB/IG square). Missing TikTok media is held later.
 
+        if produce_clip is not None and needs_clips and wait_comfy is not None:
+            if not wait_comfy():
+                # ComfyUI never answered /system_stats: no clip can render. The TikTok items are held with a clear reason and keep their
+                # 720x1280 still (Social can post the still); nothing falls back to another backend.
+                for plan in needs_clips:
+                    if plan.chapter is not None:
+                        result.clip_holds[(plan.novel, int(plan.chapter))] = (
+                            f"{HOLD_CLIP_MISSING}:COMFY_UNREACHABLE:/system_stats did not answer within {COMFY_STATS_WAIT_S:g}s"
+                        )
+                needs_clips = []
         if produce_clip is not None:
             for plan in needs_clips:
                 chapter = plan.chapter
