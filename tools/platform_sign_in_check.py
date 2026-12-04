@@ -5,10 +5,16 @@ signedIn from the final host+path only (login redirect vs logged-in page), then
 closes that tab. Never reads, prints, or exports cookies, storage, or query strings.
 Does not start the release worker, does not POST /api/release-automation-start,
 and does not change the existing browser session.
+
+Refuses to run (reason worker_active) while the release worker is active:
+the same runtime.running field preflight/status reports as workerRunning, plus
+the AzureInkbladeReleaseWorker scheduled task state. Errors in that check fail
+closed (also reason worker_active) and no tab is opened.
 """
 from __future__ import annotations
 
 import argparse
+import subprocess
 import json
 import sys
 import time
@@ -19,6 +25,9 @@ from typing import Any, Callable, Mapping
 from urllib.parse import urlparse
 
 CHROME_BRIDGE_URL = "http://127.0.0.1:9222"
+STATUS_URL = "http://127.0.0.1:8765/api/release-automation-status"
+RELEASE_WORKER_TASK_NAME = "AzureInkbladeReleaseWorker"
+REASON_WORKER_ACTIVE = "worker_active"
 PATREON_CREATOR_POSTS_URL = "https://www.patreon.com/posts"
 ROYAL_ROAD_AUTHOR_DASHBOARD_URL = "https://www.royalroad.com/author-dashboard"
 NAVIGATION_TIMEOUT_SECONDS = 30.0
@@ -103,6 +112,95 @@ def chrome_bridge_available(base_url: str = CHROME_BRIDGE_URL, timeout: float = 
             return 200 <= int(getattr(response, "status", 200) or 200) < 500
     except (urllib.error.URLError, TimeoutError, OSError, ValueError):
         return False
+
+
+def release_worker_running_from_status(status: Mapping[str, Any] | None) -> bool:
+    """True when /api/release-automation-status reports runtime.running (kick's workerRunning)."""
+    status = status or {}
+    runtime = status.get("runtime") if isinstance(status.get("runtime"), dict) else {}
+    return bool(runtime.get("running"))
+
+
+def parse_schtasks_status(output: str) -> str:
+    """Return the Status field from ``schtasks /Query /FO LIST`` output."""
+    for line in str(output or "").splitlines():
+        stripped = line.strip()
+        if stripped.lower().startswith("status:"):
+            value = stripped.split(":", 1)[1].strip()
+            if value:
+                return value
+    raise RuntimeError("schtasks output had no Status field")
+
+
+def task_state_is_running(state: str) -> bool:
+    return str(state or "").strip().lower() == "running"
+
+
+def fetch_release_automation_status(url: str = STATUS_URL, timeout: float = 20.0) -> dict[str, Any]:
+    payload = _http_json(url, timeout=timeout)
+    if not isinstance(payload, dict):
+        raise RuntimeError("release-automation-status returned a non-object")
+    return payload
+
+
+def query_release_worker_task_state(*, run_fn: Callable[..., Any] | None = None) -> str:
+    """Query AzureInkbladeReleaseWorker via schtasks. Raises if the state cannot be read."""
+    run = subprocess.run if run_fn is None else run_fn
+    done = run(
+        ["schtasks", "/Query", "/TN", RELEASE_WORKER_TASK_NAME, "/FO", "LIST", "/V"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if int(getattr(done, "returncode", 1) or 0) != 0:
+        err = (getattr(done, "stderr", None) or getattr(done, "stdout", None) or "schtasks failed")
+        raise RuntimeError(str(err).strip()[:300] or "schtasks failed")
+    return parse_schtasks_status(getattr(done, "stdout", "") or "")
+
+
+def inspect_release_worker(
+    *,
+    status_fn: Callable[[], Mapping[str, Any]] | None = None,
+    task_state_fn: Callable[[], str] | None = None,
+) -> dict[str, Any]:
+    """Report whether the release worker is active. Any check error fails closed as worker_active."""
+    info: dict[str, Any] = {
+        "reason": "",
+        "workerRunning": False,
+        "taskState": "",
+        "workerCheckError": "",
+    }
+    try:
+        status = (status_fn or fetch_release_automation_status)()
+        info["workerRunning"] = release_worker_running_from_status(status)
+    except Exception as exc:  # fail closed
+        info["reason"] = REASON_WORKER_ACTIVE
+        info["workerCheckError"] = f"status:{type(exc).__name__}:{str(exc)[:200]}"
+        return info
+    try:
+        state = (task_state_fn or query_release_worker_task_state)()
+        info["taskState"] = str(state or "")
+    except Exception as exc:  # fail closed
+        info["reason"] = REASON_WORKER_ACTIVE
+        info["workerCheckError"] = f"task:{type(exc).__name__}:{str(exc)[:200]}"
+        return info
+    if info["workerRunning"] or task_state_is_running(info["taskState"]):
+        info["reason"] = REASON_WORKER_ACTIVE
+    return info
+
+
+def _worker_active_result(probe: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "reason": REASON_WORKER_ACTIVE,
+        "workerRunning": bool(probe.get("workerRunning")),
+        "taskState": str(probe.get("taskState") or ""),
+        "workerCheckError": str(probe.get("workerCheckError") or ""),
+        "signedIn": False,
+        "bridgeReady": False,
+        "targets": [],
+        "message": "Refused: the release worker is active (worker_active).",
+    }
 
 
 def _list_targets(base_url: str) -> list[dict[str, Any]]:
@@ -205,7 +303,15 @@ def run_sign_in_check(
     base_url: str = CHROME_BRIDGE_URL,
     available_fn: Callable[[], bool] | None = None,
     check_one_fn: Callable[[Mapping[str, str]], dict[str, Any]] | None = None,
+    status_fn: Callable[[], Mapping[str, Any]] | None = None,
+    task_state_fn: Callable[[], str] | None = None,
+    inspect_fn: Callable[[], Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    probe = inspect_fn() if inspect_fn is not None else inspect_release_worker(
+        status_fn=status_fn, task_state_fn=task_state_fn,
+    )
+    if probe.get("reason") == REASON_WORKER_ACTIVE:
+        return _worker_active_result(probe)
     available = chrome_bridge_available if available_fn is None else available_fn
     if not available():
         return {
@@ -237,6 +343,8 @@ def main(argv: list[str] | None = None) -> int:
     result = run_sign_in_check()
     # Only host+path is present on each target.url; no cookies, storage, or query strings.
     print(json.dumps(result, indent=1))
+    if result.get("reason") == REASON_WORKER_ACTIVE:
+        return 2
     if not result.get("bridgeReady"):
         return 2
     return 0 if result.get("signedIn") else 1
