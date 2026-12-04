@@ -7,6 +7,8 @@ newest chapter verified live on Patreon from local release-status records.
 
 from __future__ import annotations
 
+from tools.media_validity import MIN_SOCIAL_VIDEO_SECONDS
+
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any, Iterable, Tuple
@@ -108,7 +110,7 @@ EXPECTED_FRAMES = 73
 EXPECTED_FPS = 24
 EXPECTED_WIDTH = 1080
 EXPECTED_HEIGHT = 1920
-MIN_SECONDS = 3.0
+MIN_SECONDS = MIN_SOCIAL_VIDEO_SECONDS
 
 WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday")
 

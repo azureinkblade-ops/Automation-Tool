@@ -16,7 +16,7 @@ One switch: env ``CHAPTER_VIDEO_BACKEND``
     off               wiring disabled: the legacy FFmpeg slideshow builder is untouched
 
 Tunables (all optional): CHAPTER_VIDEO_FRAMES (73, must be 4n+1), CHAPTER_VIDEO_FPS (24),
-CHAPTER_VIDEO_MIN_SECONDS (3.0, floored at 3.0), CHAPTER_VIDEO_LOOP_FALLBACK (0; explicit
+CHAPTER_VIDEO_MIN_SECONDS (MIN_SOCIAL_VIDEO_SECONDS, floored at that constant), CHAPTER_VIDEO_LOOP_FALLBACK (0; explicit
 opt-in ffmpeg loop of a too-short clip), CHAPTER_VIDEO_MIN_FREE_VRAM_MIB (0 = as in the
 passing Wan health check), CHAPTER_VIDEO_MAX_WAIT_S (1200), CHAPTER_VIDEO_COMFY_LAUNCHER,
 CHAPTER_VIDEO_STOP_COMFY_AFTER (1: stop ComfyUI only if this run started it),
@@ -892,6 +892,8 @@ def _produce_chapter_clip_inner(
     cfg: Optional[ChapterVideoConfig] = None,
     seed: Optional[int] = None,
     source_character_intent: str = "INTENT_NO",
+    source_character_id_or_na: str = "n/a",
+    asset_role: str = "",
     pipeline_builder: Optional[PipelineBuilder] = None,
     comfy_runner: LauncherRunner = default_launcher_runner,
     skip_comfy_guard: bool = False,
@@ -979,6 +981,8 @@ def _produce_chapter_clip_inner(
                     source_image_sha256=sha,
                     image_source_approved=True,
                     source_character_intent=source_character_intent,
+                    source_character_id_or_na=source_character_id_or_na,
+                    asset_role=asset_role,
                     source_width=int(width),
                     source_height=int(height),
                 ),
@@ -1129,6 +1133,8 @@ def produce_chapter_clip(
     cfg: Optional[ChapterVideoConfig] = None,
     seed: Optional[int] = None,
     source_character_intent: str = "INTENT_NO",
+    source_character_id_or_na: str = "n/a",
+    asset_role: str = "",
     pipeline_builder: Optional[PipelineBuilder] = None,
     comfy_runner: LauncherRunner = default_launcher_runner,
     skip_comfy_guard: bool = False,
@@ -1164,6 +1170,8 @@ def produce_chapter_clip(
                 cfg=cfg,
                 seed=seed,
                 source_character_intent=source_character_intent,
+                source_character_id_or_na=source_character_id_or_na,
+                asset_role=asset_role,
                 pipeline_builder=pipeline_builder,
                 comfy_runner=comfy_runner,
                 skip_comfy_guard=skip_comfy_guard,

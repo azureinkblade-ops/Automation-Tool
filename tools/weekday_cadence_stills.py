@@ -8,6 +8,7 @@ A blocked governed generation never falls back to an old, stock, or banked image
 
 from __future__ import annotations
 
+import json
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -388,6 +389,44 @@ def _comfy_unreachable(reason: Any) -> bool:
     return any(marker in text for marker in _COMFY_DOWN_MARKERS)
 
 
+def cadence_clip_structured_intent(still: Path) -> tuple[str, str, str]:
+    """(intent, character_id, asset_role) from the still sidecar. Never from prompt text."""
+    from tools.wan_clip_profile import static_subject_kind, structured_fields_from_mapping
+    from tools.weekday_cadence_media import depiction_from_still
+    data: dict = {}
+    image = Path(still)
+    for cand in (
+        image.with_name(image.name + ".identity_preservation.json"),
+        image.with_name(image.name + ".provider.json"),
+        image.with_name(image.name + ".v2provenance.json"),
+    ):
+        if cand.is_file():
+            try:
+                rec = json.loads(cand.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                rec = None
+            if isinstance(rec, dict):
+                data.update(rec)
+                nested = rec.get("v2Provenance") if isinstance(rec.get("v2Provenance"), dict) else {}
+                data.update({k: v for k, v in nested.items() if k not in data})
+    fields = structured_fields_from_mapping(data)
+    character_id = fields["character_id"] or "n/a"
+    asset_role = fields["asset_role"]
+    kind = static_subject_kind(
+        intent=fields["intent"] or depiction_from_still(image),
+        character_id=character_id,
+        asset_role=asset_role,
+        depicted_characters=fields["depicted_characters"],
+    )
+    if kind == "release":
+        intent = "RELEASE"
+    elif kind == "character":
+        intent = "CHARACTER"
+    else:
+        intent = "INTENT_NO"
+    return intent, character_id, asset_role
+
+
 @dataclass
 class CadenceClipAdapter:
     """Map produce_chapter_clip (603cbeb Wan chain) onto ClipResult.
@@ -411,7 +450,7 @@ class CadenceClipAdapter:
 
         digest = hashlib.sha256(Path(still).read_bytes()).hexdigest()
         params = "|".join(str(x) for x in (cfg.backend, tuple(cfg.backend_order), cfg.frames, cfg.fps, cfg.min_seconds, cfg.loop_fallback,
-                                           "INTENT_NO"))
+                                           cadence_clip_structured_intent(still)))
         return f"{digest}:{params}"
 
     def _config(self):
@@ -452,12 +491,15 @@ class CadenceClipAdapter:
             return _clip_replace(cached, reused_existing=True)   # same still + same clip parameters already rendered in this run
 
         def _run(suffix: str = ""):
+            intent, character_id, asset_role = cadence_clip_structured_intent(still)
             return produce(
                 still,
                 workflow_id=f"cadence-{novel}-{chapter}{suffix}",
                 store_root=self.store_root,
                 still_approved=True,
-                source_character_intent="INTENT_NO",
+                source_character_intent=intent,
+                source_character_id_or_na=character_id,
+                asset_role=asset_role,
                 cfg=cfg,
             )
 

@@ -22,11 +22,12 @@ from typing import Any, Callable, Mapping, Sequence
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from tools.daily_pack_build import read_approval, validate_pack
+from tools.media_validity import MIN_SOCIAL_VIDEO_SECONDS
 
 WIDTH, HEIGHT, FPS = 1080, 1920, 30
 MIN_SECONDS, MAX_SECONDS = 60.0, 90.0
 TARGET_MIN, TARGET_MAX = 65.0, 75.0
-CLIP_MIN_SECONDS = 3.0
+CLIP_MIN_SECONDS = MIN_SOCIAL_VIDEO_SECONDS
 DEFAULT_NOVELS = ("EN", "HP", "HA", "SF")
 DEFAULT_XFADE = 0.5
 DEFAULT_CARD = 2.5

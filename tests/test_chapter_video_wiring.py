@@ -1,4 +1,4 @@
-"""CHAPTER_VIDEO_WIRING: Wan -> SVD -> MEDIA_HOLD, ComfyUI guard, >=3 s gate, app.py call sites.
+"""CHAPTER_VIDEO_WIRING: Wan -> SVD -> MEDIA_HOLD, ComfyUI guard, shared clip-duration floor, app.py call sites.
 
 CPU only. ComfyUI is never launched or contacted: the launcher runner and the Comfy transport are fakes.
 ffmpeg/ffprobe are used only to make/probe tiny local mp4 files (skipped when unavailable).
@@ -31,11 +31,11 @@ needs_ffmpeg = pytest.mark.skipif(not (FFMPEG and FFPROBE), reason="ffmpeg/ffpro
 
 # --------------------------------------------------------------------------- config
 
-def test_defaults_are_wan_73_frames_24fps_3s_no_loop():
+def test_defaults_are_wan_73_frames_24fps_no_loop():
     cfg = cvw.ChapterVideoConfig.from_env({})
     assert cfg.backend == "wan_22" and cfg.enabled
     assert (cfg.frames, cfg.fps) == (73, 24)
-    assert cfg.min_seconds == 3.0 and cfg.loop_fallback is False
+    assert cfg.min_seconds == MIN_SOCIAL_VIDEO_SECONDS and cfg.loop_fallback is False
     assert cfg.problems == () and cfg.wan_clip_seconds >= 3.0
     assert cfg.backend_order == ["wan_22", "svd_xt_1_1"]
     assert cfg.idle_restart is True  # an already-running idle ComfyUI is restarted via the launcher by default
@@ -68,8 +68,8 @@ def test_17_frames_is_rejected_as_too_short_unless_loop_opt_in():
     assert looped.loop_fallback and not looped.problems
 
 
-def test_min_seconds_is_floored_at_3():
-    assert cvw.ChapterVideoConfig.from_env({"CHAPTER_VIDEO_MIN_SECONDS": "1"}).min_seconds == 3.0
+def test_min_seconds_is_floored_at_shared_minimum():
+    assert cvw.ChapterVideoConfig.from_env({"CHAPTER_VIDEO_MIN_SECONDS": "1"}).min_seconds == MIN_SOCIAL_VIDEO_SECONDS
     assert cvw.ChapterVideoConfig.from_env({"CHAPTER_VIDEO_MIN_SECONDS": "5"}).min_seconds == 5.0
 
 

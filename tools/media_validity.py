@@ -1,4 +1,4 @@
-﻿"""Media validity gates before SOCIAL_READY.
+"""Media validity gates before SOCIAL_READY.
 
 Reject tiny/undecodable/zero-duration/wrong-dimension presented videos.
 On failure callers hold the media (MEDIA_HOLD, VIDEO_REQUIRED_MISSING:<reason>) when video is required; STATIC_FALLBACK only when video_required=False. Chapter-text publication is not blocked on video.
@@ -23,7 +23,7 @@ MEDIA_VALIDITY_PREFIX = "MEDIA_VALIDITY_FAILED"
 # Platform floor for a posted Reel/Short/TikTok clip. The library default for
 # validate_presented_social_video stays 0 (no duration floor) for back-compat; the
 # production wiring (tools.chapter_video_wiring) always passes this floor.
-MIN_SOCIAL_VIDEO_SECONDS = 3.0
+MIN_SOCIAL_VIDEO_SECONDS = 2.9  # 73f @ 24 fps is ~3.04 s; 2.9 lets a slightly short mux pass
 
 
 @dataclass

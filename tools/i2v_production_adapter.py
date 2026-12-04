@@ -243,6 +243,7 @@ class SourceImageRef:
     source_path: Optional[str] = None
     source_character_intent: str = "UNKNOWN"
     source_character_id_or_na: str = "N/A"
+    asset_role: str = ""
     # raw pixels optional for pure-metadata unit tests
     image_bytes: Optional[bytes] = None
 
@@ -799,6 +800,23 @@ WAN22_DEFAULT_NEGATIVE = (
     "jpeg artifacts, ugly, deformed, extra fingers, bad hands, bad face, "
     "mutated limbs, fused fingers, still frame, cluttered background"
 )
+
+
+def resolve_wan22_motion_prompts(motion_plan: Optional[Mapping[str, Any]], source_image: SourceImageRef) -> tuple[str, str, str]:
+    """Pick Wan positive/negative from structured intent, never from prompt wording."""
+    from tools.wan_clip_profile import resolve_wan_prompts, structured_fields_from_mapping
+    mp = motion_plan or {}
+    fields = structured_fields_from_mapping(mp)
+    pos, neg, profile = resolve_wan_prompts(
+        positive=str(mp.get("positive_prompt") or mp.get("prompt") or ""),
+        negative=str(mp.get("negative_prompt") or ""),
+        default_negative=WAN22_DEFAULT_NEGATIVE,
+        intent=fields["intent"] or source_image.source_character_intent,
+        character_id=fields["character_id"] or source_image.source_character_id_or_na,
+        asset_role=fields["asset_role"] or getattr(source_image, "asset_role", "") or "",
+        depicted_characters=fields["depicted_characters"],
+    )
+    return pos, neg, profile
 WAN22_WORKFLOW_TEMPLATE_RELPATH = "tools/workflow_templates/i2v/wan_22_ti2v_5b.json"
 # Node "8" decode (VAEDecodeTiled); values from Research's clean 3/3 tiled-decode trials 2026-11-21.
 WAN22_DECODE_TILE_SIZE = 512
@@ -1306,8 +1324,7 @@ class ImageToVideoAdapter:
                     else:
                         if backend_id == BACKEND_ID_WAN_22:
                             mp = motion_plan or {}
-                            pos = str(mp.get("positive_prompt") or mp.get("prompt") or "")
-                            neg = str(mp.get("negative_prompt") or WAN22_DEFAULT_NEGATIVE)
+                            pos, neg, _profile = resolve_wan22_motion_prompts(mp, source_image)
                             workflow = build_wan_22_ti2v_workflow(
                                 image_filename=image_filename,
                                 seed=seed,
@@ -1726,8 +1743,7 @@ class ImageToVideoAdapter:
                 )
 
             mp = motion_plan or {}
-            pos = str(mp.get("positive_prompt") or mp.get("prompt") or "")
-            neg = str(mp.get("negative_prompt") or WAN22_DEFAULT_NEGATIVE)
+            pos, neg, _profile = resolve_wan22_motion_prompts(mp, source_image)
             workflow = build_wan_22_ti2v_workflow(
                 image_filename=image_filename,
                 seed=int(seed),

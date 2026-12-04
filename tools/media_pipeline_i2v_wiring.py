@@ -86,6 +86,7 @@ class ProductionI2VPort:
             source_path=still.image_path or None,
             source_character_intent=still.source_character_intent,
             source_character_id_or_na=still.source_character_id_or_na,
+            asset_role=str(getattr(still, "asset_role", "") or ""),
             image_bytes=image_bytes,
         )
         motion_plan = self.motion_plan_factory(backend_id, still) if self.motion_plan_factory else None

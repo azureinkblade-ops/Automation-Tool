@@ -67,6 +67,7 @@ class ApprovedStillRef:
     image_source_approved: bool = True
     source_character_intent: str = "INTENT_NO"
     source_character_id_or_na: str = "n/a"
+    asset_role: str = ""
     source_width: int = 768
     source_height: int = 1344
 

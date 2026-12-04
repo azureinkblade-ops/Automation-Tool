@@ -53,13 +53,13 @@ import sys
 import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
+from tools.media_validity import MIN_SOCIAL_VIDEO_SECONDS as MIN_CLIP_SECONDS
 
 DEFAULT_ROOT = r"C:\Users\David\Documents\Automation tool"
 KOHYA_LORA_SHAS = frozenset({
     "D5D22D74E4D1669198C148BA36AA69D98BD231E36D6414578DF9310969FE85FF",  # Main Posts kohya
     "9EE8DE743D68375F2DC4B27DD3ECCDB29CB1D5EAE178D5DC11F68E71B362B388",  # realistic kohya
 })
-MIN_CLIP_SECONDS = 3.0
 GPU_RETRY_INTERVAL_SECONDS = 15 * 60
 GPU_RETRY_MAX_SECONDS = 4 * 60 * 60
 RUN_SLOTS = ((1, 0), (5, 0))  # local times of the scheduled triggers

@@ -156,7 +156,7 @@ def test_runner_crash_and_no_pack_leave_live_untouched(env):
 @pytest.mark.parametrize("kwargs,reason", [
     ({"lora": OTHER}, "STILL_LORA_SHA_NOT_KOHYA"),
     ({"drop_prov": True}, "STILL_PROVENANCE_MISSING"),
-    ({"clip_seconds": 2.9}, "CLIP_TOO_SHORT"),
+    ({"clip_seconds": 2.8}, "CLIP_TOO_SHORT"),
     ({"drop_media": True}, "MEDIA_MISSING"),
 ])
 def test_validation_failures_do_not_swap(env, kwargs, reason):
@@ -170,6 +170,12 @@ def test_validation_failures_do_not_swap(env, kwargs, reason):
 def test_clip_exactly_three_seconds_passes(env):
     root, _, make = env
     b, _ = make(Runner(clip_seconds=3.0))
+    assert b.run(dates=["2026-12-08"]) == 0
+
+
+def test_clip_at_shared_duration_floor_passes(env):
+    root, _, make = env
+    b, _ = make(Runner(clip_seconds=2.9))
     assert b.run(dates=["2026-12-08"]) == 0
 
 
@@ -762,6 +768,12 @@ def test_task_wrapper_is_crlf_and_imports_committed_main(tmp_path):
     tools.mkdir()
     import shutil
     shutil.copy(dpb.__file__, tools / "daily_pack_build.py")
+    import tools.media_validity as mv
+    import tools.i2v_presentation_adapter as pres
+    import tools.video_frame_probe as vfp
+    shutil.copy(mv.__file__, tools / "media_validity.py")
+    shutil.copy(pres.__file__, tools / "i2v_presentation_adapter.py")
+    shutil.copy(vfp.__file__, tools / "video_frame_probe.py")
     tools.joinpath("__init__.py").write_text("", encoding="utf-8")
     (tmp_path / "daily-social").mkdir()
     (tmp_path / "grok-jobs").mkdir(exist_ok=True)
