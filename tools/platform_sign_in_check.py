@@ -1,0 +1,246 @@
+"""Read-only Patreon and Royal Road sign-in check via the helper Chrome on port 9222.
+
+Opens each destination in a new tab on the already-running debug Chrome, reports
+signedIn from the final host+path only (login redirect vs logged-in page), then
+closes that tab. Never reads, prints, or exports cookies, storage, or query strings.
+Does not start the release worker, does not POST /api/release-automation-start,
+and does not change the existing browser session.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Callable, Mapping
+from urllib.parse import urlparse
+
+CHROME_BRIDGE_URL = "http://127.0.0.1:9222"
+PATREON_CREATOR_POSTS_URL = "https://www.patreon.com/posts"
+ROYAL_ROAD_AUTHOR_DASHBOARD_URL = "https://www.royalroad.com/author-dashboard"
+NAVIGATION_TIMEOUT_SECONDS = 30.0
+NAVIGATION_POLL_SECONDS = 0.5
+
+TARGETS = (
+    {"id": "patreon", "label": "Patreon creator posts", "url": PATREON_CREATOR_POSTS_URL},
+    {"id": "royalroad", "label": "Royal Road author dashboard", "url": ROYAL_ROAD_AUTHOR_DASHBOARD_URL},
+)
+
+
+def redacted_url(url: str) -> str:
+    """Scheme, host, and path only. Query, fragment, userinfo, and tokens are dropped."""
+    parsed = urlparse(str(url or "").strip())
+    if not parsed.scheme and not parsed.netloc:
+        path = parsed.path or ""
+        return path.split("?", 1)[0].split("#", 1)[0]
+    host = parsed.hostname or parsed.netloc.split("@")[-1].split(":")[0]
+    if parsed.port:
+        netloc = f"{host}:{parsed.port}"
+    else:
+        netloc = host or parsed.netloc.split("@")[-1]
+    path = parsed.path or ""
+    return f"{parsed.scheme}://{netloc}{path}"
+
+
+def _host_path(url: str) -> tuple[str, str]:
+    parsed = urlparse(str(url or "").strip())
+    host = (parsed.hostname or parsed.netloc.split("@")[-1].split(":")[0] or "").lower()
+    path = (parsed.path or "/").lower()
+    if len(path) > 1 and path.endswith("/"):
+        path = path.rstrip("/")
+    return host, path
+
+
+def classify_patreon_signed_in(final_url: str) -> bool:
+    """True when the tab stayed on a logged-in Patreon page, not a login redirect."""
+    host, path = _host_path(final_url)
+    if not host:
+        return False
+    if host == "login.patreon.com" or host.endswith(".login.patreon.com"):
+        return False
+    if "patreon.com" not in host:
+        return False
+    if path == "/login" or path.startswith("/login/") or path.startswith("/auth") or "/login" in path:
+        return False
+    return True
+
+
+def classify_royal_road_signed_in(final_url: str) -> bool:
+    """True when the tab landed on the author dashboard, not a login redirect."""
+    host, path = _host_path(final_url)
+    if not host or "royalroad.com" not in host:
+        return False
+    if path == "/account/login" or path.startswith("/account/login"):
+        return False
+    if path == "/login" or path.startswith("/login/"):
+        return False
+    return "author-dashboard" in path
+
+
+def classify_signed_in(target_id: str, final_url: str) -> bool:
+    if target_id == "patreon":
+        return classify_patreon_signed_in(final_url)
+    if target_id == "royalroad":
+        return classify_royal_road_signed_in(final_url)
+    raise ValueError(f"unknown target: {target_id}")
+
+
+def _http_json(url: str, method: str = "GET", timeout: float = 10.0) -> Any:
+    request = urllib.request.Request(url, method=method)
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        raw = response.read().decode("utf-8", "replace")
+    if not raw.strip():
+        return {}
+    return json.loads(raw)
+
+
+def chrome_bridge_available(base_url: str = CHROME_BRIDGE_URL, timeout: float = 2.0) -> bool:
+    try:
+        with urllib.request.urlopen(base_url, timeout=timeout) as response:
+            return 200 <= int(getattr(response, "status", 200) or 200) < 500
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return False
+
+
+def _list_targets(base_url: str) -> list[dict[str, Any]]:
+    payload = _http_json(f"{base_url.rstrip('/')}/json")
+    return payload if isinstance(payload, list) else []
+
+
+def _open_tab(base_url: str, url: str) -> dict[str, Any]:
+    # Prefer PUT /json/new (current Chrome) and fall back to GET if needed.
+    encoded = urllib.parse.quote(url, safe=":/")
+    new_url = f"{base_url.rstrip('/')}/json/new?{encoded}"
+    last_exc: Exception | None = None
+    for method in ("PUT", "GET"):
+        try:
+            payload = _http_json(new_url, method=method, timeout=15.0)
+            if isinstance(payload, dict) and payload.get("id"):
+                return payload
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            last_exc = exc
+    raise RuntimeError(f"could not open a new Chrome tab: {last_exc}")
+
+
+def _close_tab(base_url: str, target_id: str) -> None:
+    close_url = f"{base_url.rstrip('/')}/json/close/{urllib.parse.quote(target_id, safe='')}"
+    try:
+        urllib.request.urlopen(urllib.request.Request(close_url, method="GET"), timeout=10.0).read()
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        try:
+            urllib.request.urlopen(urllib.request.Request(close_url, method="PUT"), timeout=10.0).read()
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            pass
+
+
+def _current_url(base_url: str, target_id: str) -> str:
+    for item in _list_targets(base_url):
+        if str(item.get("id") or "") == target_id:
+            return str(item.get("url") or "")
+    return ""
+
+
+def _wait_for_navigation(
+    base_url: str,
+    target_id: str,
+    *,
+    clock_fn: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    timeout_seconds: float = NAVIGATION_TIMEOUT_SECONDS,
+    poll_seconds: float = NAVIGATION_POLL_SECONDS,
+) -> str:
+    deadline = clock_fn() + timeout_seconds
+    last = _current_url(base_url, target_id)
+    stable = 0
+    while clock_fn() < deadline:
+        sleep_fn(poll_seconds)
+        current = _current_url(base_url, target_id)
+        if current and current == last and not current.startswith("chrome://") and current not in {"about:blank", "about:newtab"}:
+            host, _path = _host_path(current)
+            if host and not current.startswith("data:"):
+                stable += 1
+                if stable >= 2:
+                    return current
+        else:
+            stable = 0
+        last = current or last
+    return last
+
+
+def check_one(
+    target: Mapping[str, str],
+    *,
+    base_url: str = CHROME_BRIDGE_URL,
+    open_tab_fn: Callable[[str, str], dict[str, Any]] | None = None,
+    wait_fn: Callable[[str, str], str] | None = None,
+    close_tab_fn: Callable[[str, str], None] | None = None,
+) -> dict[str, Any]:
+    target_id = str(target["id"])
+    start_url = str(target["url"])
+    opener = open_tab_fn or _open_tab
+    waiter = wait_fn or (lambda _base, tab_id: _wait_for_navigation(_base, tab_id))
+    closer = close_tab_fn or _close_tab
+    tab_id = ""
+    try:
+        opened = opener(base_url, start_url)
+        tab_id = str(opened.get("id") or "")
+        final_url = waiter(base_url, tab_id) or str(opened.get("url") or "")
+        signed_in = classify_signed_in(target_id, final_url)
+        return {
+            "id": target_id,
+            "label": target.get("label") or target_id,
+            "signedIn": bool(signed_in),
+            "url": redacted_url(final_url),
+        }
+    finally:
+        if tab_id:
+            closer(base_url, tab_id)
+
+
+def run_sign_in_check(
+    *,
+    base_url: str = CHROME_BRIDGE_URL,
+    available_fn: Callable[[], bool] | None = None,
+    check_one_fn: Callable[[Mapping[str, str]], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    available = chrome_bridge_available if available_fn is None else available_fn
+    if not available():
+        return {
+            "ok": False,
+            "bridgeReady": False,
+            "signedIn": False,
+            "message": f"Helper Chrome is not reachable at {base_url}. David has to start the helper and sign in himself.",
+            "targets": [],
+        }
+    checker = check_one_fn or (lambda target: check_one(target, base_url=base_url))
+    targets = [checker(item) for item in TARGETS]
+    all_signed_in = all(bool(item.get("signedIn")) for item in targets) if targets else False
+    unsigned = [item["label"] for item in targets if not item.get("signedIn")]
+    message = "signed in" if all_signed_in else (
+        "David has to sign in himself: " + ", ".join(unsigned) + "."
+    )
+    return {
+        "ok": True,
+        "bridgeReady": True,
+        "signedIn": all_signed_in,
+        "message": message,
+        "targets": targets,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Read-only Patreon and Royal Road sign-in check via Chrome 9222")
+    parser.parse_args(argv)
+    result = run_sign_in_check()
+    # Only host+path is present on each target.url; no cookies, storage, or query strings.
+    print(json.dumps(result, indent=1))
+    if not result.get("bridgeReady"):
+        return 2
+    return 0 if result.get("signedIn") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
