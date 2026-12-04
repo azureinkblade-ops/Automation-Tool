@@ -23419,22 +23419,32 @@ def chapter_release_upload_queue_status(refresh: bool = True) -> dict[str, Any]:
         ("path_initiate", "pathInitiateDate", "pathPosted", "pathPrepared"),
         ("royal_road", "royalRoadDate", "royalRoadPosted", "royalRoadPrepared"),
     ]
-    for stage, date_key, posted_key, prepared_key in stage_rules:
-        candidates = [
-            item for item in assignments
-            if item.get(date_key) and datetime.fromisoformat(str(item[date_key])).date() <= today
-            and (not item.get(posted_key) or (stage == "royal_road" and item.get("needsRoyalRoadReview")))
-        ]
-        if candidates:
-            due.append({
-                "stage": stage,
-                "assignment": sorted(candidates, key=lambda item: (
-                    str(item.get(date_key) or ""),
-                    0 if item.get(prepared_key) else 1,
-                    story_key(str(item.get("abbr") or "")),
-                    int(item.get("chapter") or 0),
-                ))[0],
-            })
+    # Prepare Due must offer every unprepared, unposted stage whose date is due, not just the
+    # first stage type. Already-prepared (or posted) stages are skipped so they cannot stay
+    # first and block the rest; a failed prepare leaves prepared=False and stays retryable.
+    for item in assignments:
+        for stage, date_key, posted_key, prepared_key in stage_rules:
+            date_text = str(item.get(date_key) or "")
+            if not date_text:
+                continue
+            try:
+                if datetime.fromisoformat(date_text).date() > today:
+                    continue
+            except ValueError:
+                continue
+            if item.get(posted_key) or item.get(prepared_key):
+                continue
+            due.append({"stage": stage, "assignment": item})
+    due.sort(key=lambda row: (
+        str((row.get("assignment") or {}).get({
+            "inner_disciple": "innerDiscipleDate",
+            "path_initiate": "pathInitiateDate",
+            "royal_road": "royalRoadDate",
+        }.get(str(row.get("stage") or ""), "") ) or ""),
+        {"inner_disciple": 0, "path_initiate": 1, "royal_road": 2}.get(str(row.get("stage") or ""), 9),
+        story_key(str((row.get("assignment") or {}).get("abbr") or "")),
+        int((row.get("assignment") or {}).get("chapter") or 0),
+    ))
     next_batches: dict[str, list[dict[str, Any]]] = {}
     for stage, date_key, posted_key, prepared_key in stage_rules:
         candidates = [
@@ -25555,9 +25565,19 @@ def prepare_due_chapter_releases() -> dict[str, Any]:
     prepared = []
     errors = []
     patreon_stage_started = False
+    _flags = {
+        "inner_disciple": ("innerPosted", "innerPrepared"),
+        "path_initiate": ("pathPosted", "pathPrepared"),
+        "royal_road": ("royalRoadPosted", "royalRoadPrepared"),
+    }
     for item in status.get("due", []):
         assignment = item.get("assignment") if isinstance(item.get("assignment"), dict) else {}
         stage = str(item.get("stage") or "")
+        posted_flag, prepared_flag = _flags.get(stage, (None, None))
+        # Skip already prepared or posted when picking the next stage. Do not treat a skip as
+        # having started a Patreon editor, or later due stages stay unreachable.
+        if posted_flag and (assignment.get(posted_flag) or assignment.get(prepared_flag)):
+            continue
         if stage in {"inner_disciple", "path_initiate"} and patreon_stage_started:
             errors.append({
                 "key": assignment.get("key"),
@@ -25566,7 +25586,10 @@ def prepare_due_chapter_releases() -> dict[str, Any]:
             })
             continue
         try:
-            prepared.append(prepare_chapter_release_stage(str(assignment.get("key") or ""), stage))
+            result = prepare_chapter_release_stage(str(assignment.get("key") or ""), stage)
+            if result.get("skipped") or result.get("alreadyPrepared"):
+                continue
+            prepared.append(result)
             if stage in {"inner_disciple", "path_initiate"}:
                 patreon_stage_started = True
         except Exception as exc:

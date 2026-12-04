@@ -110,3 +110,24 @@ def test_client_retries_until_prompt_executed_flushes(tmp_path, monkeypatch):
     monkeypatch.setattr(client, "_log_text_since", delayed)
     client.wait_for_completion("P1", poll_interval=0.05, max_seconds=2)
     assert state["n"] >= 3
+
+
+def test_flush_wait_is_capped_at_30_seconds(monkeypatch):
+    monkeypatch.delenv(ex.V2_LOG_FLUSH_WAIT_SECONDS_ENV, raising=False)
+    assert ex.V2_LOG_FLUSH_WAIT_SECONDS_MAX == 30.0
+    assert ex.resolve_v2_log_flush_wait_seconds(999) == 30.0
+    monkeypatch.setenv(ex.V2_LOG_FLUSH_WAIT_SECONDS_ENV, '120')
+    assert ex.resolve_v2_log_flush_wait_seconds() == 30.0
+    assert ex.resolve_v2_log_flush_wait_seconds(1.5) == 1.5
+
+
+def test_flush_wait_is_bounded_by_remaining_max_seconds(monkeypatch):
+    monkeypatch.setenv(ex.V2_LOG_FLUSH_WAIT_SECONDS_ENV, '30')
+    deadline = time.time() + 0.2
+    flush_at = ex.v2_log_flush_deadline(deadline)
+    assert flush_at <= deadline + 0.05
+    assert flush_at >= time.time()
+    # already expired overall deadline: no extra flush wait
+    past = time.time() - 5
+    assert ex.v2_log_flush_deadline(past) <= time.time() + 0.05
+

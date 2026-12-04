@@ -207,13 +207,15 @@ _PROMPT_UUID_RE = re.compile(
 )
 
 V2_LOG_FLUSH_WAIT_SECONDS_DEFAULT = 3.0
+V2_LOG_FLUSH_WAIT_SECONDS_MAX = 30.0
 V2_LOG_FLUSH_WAIT_SECONDS_ENV = "V2_LOG_FLUSH_WAIT_SECONDS"
 
 
 def resolve_v2_log_flush_wait_seconds(explicit: Any = None) -> float:
     """Extra seconds to wait for 'got prompt' / 'Prompt executed' to flush after the history shows outputs.
 
-    0 is allowed (no extra wait). Invalid, negative, NaN or infinite values fall back to the 3s default.
+    0 is allowed (no extra wait). Values above 30s are capped at 30s. Invalid, negative,
+    NaN or infinite values fall back to the 3s default.
     """
     seconds: Any
     if explicit is not None:
@@ -229,7 +231,19 @@ def resolve_v2_log_flush_wait_seconds(explicit: Any = None) -> float:
         return V2_LOG_FLUSH_WAIT_SECONDS_DEFAULT
     if value != value or value in (float("inf"), float("-inf")) or value < 0:
         return V2_LOG_FLUSH_WAIT_SECONDS_DEFAULT
+    if value > V2_LOG_FLUSH_WAIT_SECONDS_MAX:
+        return V2_LOG_FLUSH_WAIT_SECONDS_MAX
     return value
+
+
+def v2_log_flush_deadline(completion_deadline: float) -> float:
+    """When history already shows outputs, wait this long for the log proof to flush.
+
+    The wait is the configured flush budget, capped at 30s and never past completion_deadline
+    (the remaining max_seconds of wait_for_completion).
+    """
+    remaining = completion_deadline - time.time()
+    return time.time() + min(resolve_v2_log_flush_wait_seconds(), max(0.0, remaining))
 
 
 def _stripped_source_lines(*sources: Any) -> List[str]:
@@ -341,6 +355,10 @@ def resolve_comfyui_log_path(explicit: Any = None) -> Optional[Path]:
     if pointer.is_file():
         try:
             text = pointer.read_text(encoding="utf-8").strip()
+        except UnicodeError as exc:
+            raise V2ComfyUILogMissing(
+                f"ComfyUI current-log pointer {pointer} is not valid UTF-8: {exc} (fail closed)"
+            ) from exc
         except OSError as exc:
             raise V2ComfyUILogMissing(
                 f"cannot read the ComfyUI current-log pointer {pointer}: {exc} (fail closed)"
@@ -350,6 +368,11 @@ def resolve_comfyui_log_path(explicit: Any = None) -> Optional[Path]:
                 f"ComfyUI current-log pointer {pointer} is empty; the LoRA load cannot be verified (fail closed)"
             )
         path = Path(text)
+        if path.is_dir():
+            raise V2ComfyUILogMissing(
+                f"ComfyUI current-log pointer {pointer} points at a directory {path}; "
+                "the LoRA load cannot be verified (fail closed)"
+            )
         if not path.is_file():
             raise V2ComfyUILogMissing(
                 f"ComfyUI current-log pointer {pointer} points at missing log {path}; "
@@ -684,7 +707,7 @@ class HttpComfyUIExecutionClient:
                 if "outputs" in entry:
                     # fail closed: a LoRA whose keys did not load means the image was rendered without it.
                     # After completion, retry briefly so 'got prompt' / 'Prompt executed' can flush to the log.
-                    flush_deadline = time.time() + resolve_v2_log_flush_wait_seconds()
+                    flush_deadline = v2_log_flush_deadline(deadline)
                     while True:
                         try:
                             assert_lora_keys_loaded(prompt_id, entry, history, self._log_text_since(prompt_id))

@@ -86,3 +86,23 @@ def test_launcher_does_not_freeze_comfyui_log_path_to_a_specific_file():
     assert "$env:COMFYUI_LOG_PATH =" not in text
     assert "latestErr" not in text
     assert "comfyui.current.err.log.path" in text
+
+
+def test_invalid_utf8_pointer_fails_closed(tmp_path, monkeypatch):
+    log_dir = _dir(tmp_path, monkeypatch)
+    (log_dir / 'comfyui-20200101-000000.err.log').write_text('leftover\n', encoding='utf-8')
+    (log_dir / ex.COMFYUI_CURRENT_LOG_POINTER_NAME).write_bytes(b'\xff\xfe\x00not-utf8')
+    with pytest.raises(ex.V2ComfyUILogMissing, match='valid UTF-8'):
+        ex.resolve_comfyui_log_path()
+
+
+def test_pointer_targeting_a_directory_fails_closed_and_does_not_fall_back(tmp_path, monkeypatch):
+    log_dir = _dir(tmp_path, monkeypatch)
+    leftover = log_dir / 'comfyui-20200101-000000.err.log'
+    leftover.write_text('leftover\n', encoding='utf-8')
+    target_dir = log_dir / 'not-a-log'
+    target_dir.mkdir()
+    _pointer(log_dir, target_dir)
+    with pytest.raises(ex.V2ComfyUILogMissing, match='directory'):
+        ex.resolve_comfyui_log_path()
+
