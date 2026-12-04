@@ -173,6 +173,7 @@ CleanupFailure = V2CleanupFailure
 LORA_KEY_NOT_LOADED_NEEDLE = "lora key not loaded"
 COMFYUI_LOG_PATH_ENV = "COMFYUI_LOG_PATH"
 COMFYUI_LOG_DIR_DEFAULT = Path(r"C:\Users\David\ComfyUI-Launch\logs")
+COMFYUI_CURRENT_LOG_POINTER_NAME = "comfyui.current.err.log.path"
 
 # Wait budget for a V2 SDXL render (HttpComfyUIExecutionClient.wait_for_completion).
 # 30s was too tight: a warm main-posts render took ~28.5s, so a cold load or a shared GPU times out.
@@ -240,18 +241,36 @@ def resolve_v2_wait_max_seconds(explicit: Any = None) -> float:
 
 
 def resolve_comfyui_log_path(explicit: Any = None) -> Optional[Path]:
-    """Explicit path, else $COMFYUI_LOG_PATH, else the newest comfyui-*.err.log in the launcher log dir (best effort)."""
+    """Resolve the ComfyUI err log to check for 'lora key not loaded'.
+
+    Order: an explicit path (client constructor), else $COMFYUI_LOG_PATH (manual override only),
+    else the current-log pointer written by start_comfyui_wan.ps1 on each ComfyUI start
+    (``logs/comfyui.current.err.log.path``), else the newest ``comfyui-*.err.log`` in the
+    launcher log dir. If the pointer file exists but its target is missing or unreadable,
+    raise V2ComfyUILogMissing (fail closed) instead of falling back to a stale log.
+    """
     chosen = explicit or os.environ.get(COMFYUI_LOG_PATH_ENV)
     if chosen:
         return Path(str(chosen))
-    pointer = COMFYUI_LOG_DIR_DEFAULT / "comfyui.current.err.log.path"
-    try:
-        if pointer.is_file():
+    pointer = COMFYUI_LOG_DIR_DEFAULT / COMFYUI_CURRENT_LOG_POINTER_NAME
+    if pointer.is_file():
+        try:
             text = pointer.read_text(encoding="utf-8").strip()
-            if text and Path(text).is_file():
-                return Path(text)
-    except OSError:
-        pass
+        except OSError as exc:
+            raise V2ComfyUILogMissing(
+                f"cannot read the ComfyUI current-log pointer {pointer}: {exc} (fail closed)"
+            ) from exc
+        if not text:
+            raise V2ComfyUILogMissing(
+                f"ComfyUI current-log pointer {pointer} is empty; the LoRA load cannot be verified (fail closed)"
+            )
+        path = Path(text)
+        if not path.is_file():
+            raise V2ComfyUILogMissing(
+                f"ComfyUI current-log pointer {pointer} points at missing log {path}; "
+                "the LoRA load cannot be verified (fail closed)"
+            )
+        return path
     try:
         candidates = sorted(COMFYUI_LOG_DIR_DEFAULT.glob("comfyui-*.err.log"), key=lambda p: p.stat().st_mtime)
     except OSError:

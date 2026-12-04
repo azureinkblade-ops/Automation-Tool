@@ -156,18 +156,9 @@ $appProcess = $null
 if (-not $reuseApp) {
   Write-Host ("Starting app on port {0}..." -f $Port) -ForegroundColor Green
   $env:AUTOMATION_TOOL_PORT = "$Port"
-  $comfyLogDir = "C:\Users\David\ComfyUI-Launch\logs"
-  if (-not $env:COMFYUI_LOG_PATH -or -not (Test-Path -LiteralPath $env:COMFYUI_LOG_PATH)) {
-    $latestErr = Get-ChildItem -LiteralPath $comfyLogDir -Filter "comfyui-*.err.log" -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
-    if ($latestErr) {
-      $env:COMFYUI_LOG_PATH = $latestErr.FullName
-    }
-  }
-  if ($env:COMFYUI_LOG_PATH) {
-    Write-Host ("COMFYUI_LOG_PATH: {0}" -f $env:COMFYUI_LOG_PATH)
-  } else {
-    Write-Host "WARNING: no comfyui-*.err.log found; V2 renders will fail closed until ComfyUI is logging." -ForegroundColor Yellow
-  }
+  # Do not set $env:COMFYUI_LOG_PATH to a specific err log. ComfyUI restarts write a new
+  # log, and start_comfyui_wan.ps1 updates logs\comfyui.current.err.log.path; the V2 resolver
+  # reads that pointer at render time. COMFYUI_LOG_PATH remains a manual override only.
   if ($ChosenPython -eq "py") {
     $appProcess = Start-Process -FilePath "py" -ArgumentList @("`"$AppPy`"") -PassThru -WindowStyle Hidden
   } else {
