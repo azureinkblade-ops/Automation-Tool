@@ -33,6 +33,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
 import threading
 import time
 import urllib.error
@@ -158,6 +160,61 @@ WorkflowFailure = V2WorkflowFailure
 OutputMissing = V2OutputMissing
 OutputInvalid = V2OutputInvalid
 CleanupFailure = V2CleanupFailure
+
+
+# --------------------------------------------------------------------------- #
+# LoRA-applied guard (fail closed)
+# --------------------------------------------------------------------------- #
+# ComfyUI prints "lora key not loaded: <key>" for every LoRA tensor its LoraLoader could not map onto the model
+# (a diffusers-format file, or a LoRA for another architecture). The render then silently runs WITHOUT the LoRA.
+# Any occurrence in the ComfyUI log for this prompt, or in the history/response entry, fails the render.
+
+LORA_KEY_NOT_LOADED_NEEDLE = "lora key not loaded"
+COMFYUI_LOG_PATH_ENV = "COMFYUI_LOG_PATH"
+COMFYUI_LOG_DIR_DEFAULT = Path(r"C:\Users\David\ComfyUI-Launch\logs")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+class V2LoraKeyNotLoaded(V2WorkflowFailure):
+    """ComfyUI reported LoRA keys it could not load; the output would not carry the LoRA. Fails the render."""
+
+
+def find_lora_key_not_loaded(*sources: Any) -> List[str]:
+    """Return every line (ANSI colour codes stripped) that contains 'lora key not loaded' (case-insensitive).
+
+    Each source may be a str or any JSON-serialisable object (e.g. a ComfyUI history entry)."""
+    hits: List[str] = []
+    for source in sources:
+        if source is None:
+            continue
+        text = source if isinstance(source, str) else json.dumps(source, ensure_ascii=False, default=str)
+        text = _ANSI_RE.sub("", text)
+        # a JSON dump keeps log text inside one line; split on real and escaped newlines
+        for line in re.split(r"\r?\n|\\n", text):
+            if LORA_KEY_NOT_LOADED_NEEDLE in line.lower():
+                hits.append(line.strip())
+    return hits
+
+
+def assert_lora_keys_loaded(prompt_id: str, *sources: Any) -> None:
+    hits = find_lora_key_not_loaded(*sources)
+    if hits:
+        raise V2LoraKeyNotLoaded(
+            f"ComfyUI reported {len(hits)} 'lora key not loaded' line(s) for prompt {prompt_id}; the LoRA was not "
+            f"applied, so the render is rejected (fail closed). First: {hits[0][:200]}"
+        )
+
+
+def resolve_comfyui_log_path(explicit: Any = None) -> Optional[Path]:
+    """Explicit path, else $COMFYUI_LOG_PATH, else the newest comfyui-*.err.log in the launcher log dir (best effort)."""
+    chosen = explicit or os.environ.get(COMFYUI_LOG_PATH_ENV)
+    if chosen:
+        return Path(str(chosen))
+    try:
+        candidates = sorted(COMFYUI_LOG_DIR_DEFAULT.glob("comfyui-*.err.log"), key=lambda p: p.stat().st_mtime)
+    except OSError:
+        return None
+    return candidates[-1] if candidates else None
 
 
 # --------------------------------------------------------------------------- #
@@ -349,11 +406,38 @@ class HttpComfyUIExecutionClient:
     non-local endpoint and never falls back to a cloud provider.
     """
 
-    def __init__(self, base_url: str = COMFYUI_ENDPOINT, timeout: int = 120):
+    def __init__(self, base_url: str = COMFYUI_ENDPOINT, timeout: int = 120, log_path: Any = None):
         if not base_url.startswith("http://127.0.0.1") and not base_url.startswith("http://localhost"):
             raise ValueError(f"ComfyUI client is local-only; refused endpoint {base_url!r}")
         self.endpoint = base_url.rstrip("/")
         self.timeout = timeout
+        self._explicit_log_path = log_path
+        self._log_marks: Dict[str, tuple] = {}  # prompt_id -> (log path, byte offset before submission)
+
+    def _log_mark(self) -> Optional[tuple]:
+        path = resolve_comfyui_log_path(self._explicit_log_path)
+        if path is None:
+            return None
+        try:
+            return (path, path.stat().st_size)
+        except OSError:
+            # an explicitly configured log that cannot be stat'ed cannot be verified later: remember that
+            return (path, None) if (self._explicit_log_path or os.environ.get(COMFYUI_LOG_PATH_ENV)) else None
+
+    def _log_text_since(self, prompt_id: str) -> str:
+        mark = self._log_marks.get(prompt_id)
+        if not mark:
+            return ""
+        path, offset = mark
+        try:
+            with open(path, "rb") as handle:
+                size = os.fstat(handle.fileno()).st_size
+                handle.seek(offset if (offset is not None and size >= offset) else 0)
+                return handle.read().decode("utf-8", errors="replace")
+        except OSError as exc:
+            raise V2LoraKeyNotLoaded(
+                f"cannot read the ComfyUI log {path} to verify the LoRA loaded for prompt {prompt_id}: {exc} (fail closed)"
+            ) from exc
 
     def _post(
         self, path: str, payload: Dict[str, Any], *, allow_empty_response: bool = False
@@ -423,10 +507,14 @@ class HttpComfyUIExecutionClient:
         return self.health_check()
 
     def submit_workflow(self, workflow: Dict[str, Any]) -> str:
+        mark = self._log_mark()
         result, _ = self._post("/prompt", {"prompt": workflow})
         if not isinstance(result, dict) or "prompt_id" not in result:
             raise V2SubmissionFailure(f"ComfyUI /prompt did not return prompt_id: {result!r}")
-        return str(result["prompt_id"])
+        prompt_id = str(result["prompt_id"])
+        if mark:
+            self._log_marks[prompt_id] = mark
+        return prompt_id
 
     def wait_for_completion(self, prompt_id: str, *, poll_interval: float = 0.5, max_seconds: float = 30.0) -> None:
         deadline = time.time() + max(0.1, max_seconds)
@@ -441,6 +529,8 @@ class HttpComfyUIExecutionClient:
                 if status == "error":
                     raise V2WorkflowFailure(f"ComfyUI workflow error for {prompt_id}")
                 if "outputs" in entry:
+                    # fail closed: a LoRA whose keys did not load means the image was rendered without it
+                    assert_lora_keys_loaded(prompt_id, entry, history, self._log_text_since(prompt_id))
                     return
             time.sleep(poll_interval)
         raise V2ExecutionTimeout(f"ComfyUI generation timed out for {prompt_id}")
