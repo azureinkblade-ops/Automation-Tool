@@ -418,24 +418,30 @@ def _sqlite_readonly(path: Path) -> sqlite3.Connection:
     return sqlite3.connect(uri, uri=True)
 
 
-def load_live_chapter_records(root: Path) -> dict[str, Any] | None:
+class LiveRecordsUnavailable(RuntimeError):
+    """chapter_ledger could not be read (missing DB, open/read error, or no rows). Never treated as "nothing is live"."""
+
+
+def load_live_chapter_records(root: Path) -> dict[str, Any]:
     """Read chapter_ledger (and any matching Patreon post_records) read-only.
 
     Never calls init_db, never writes, and never uses release_status.
+    Raises LiveRecordsUnavailable instead of returning None, so a failed read can not silently turn into an
+    empty "no verified chapter" pick.
     """
     db_path = Path(root) / "automation_state.db"
     if not db_path.is_file():
-        return None
+        raise LiveRecordsUnavailable(f"LEDGER_DB_MISSING:{db_path}")
     try:
         conn = _sqlite_readonly(db_path)
-    except Exception:
-        return None
+    except Exception as exc:
+        raise LiveRecordsUnavailable(f"LEDGER_DB_OPEN_FAILED:{type(exc).__name__}:{exc}") from exc
     conn.row_factory = sqlite3.Row
     try:
         try:
             rows = conn.execute("SELECT ledger_key, abbr, chapter, payload_json FROM chapter_ledger").fetchall()
-        except sqlite3.Error:
-            return None
+        except sqlite3.Error as exc:
+            raise LiveRecordsUnavailable(f"LEDGER_READ_FAILED:{type(exc).__name__}:{exc}") from exc
         post_rows = []
         try:
             post_rows = conn.execute(
@@ -489,7 +495,7 @@ def load_live_chapter_records(root: Path) -> dict[str, Any] | None:
             entry.setdefault("patreon_post_records", extras[(abbr, chapter)])
         chapters[key] = entry
     if not chapters:
-        return None
+        raise LiveRecordsUnavailable("LEDGER_EMPTY:chapter_ledger has no usable rows")
     return {"schemaVersion": 1, "chapters": chapters, "source": "chapter_ledger"}
 
 

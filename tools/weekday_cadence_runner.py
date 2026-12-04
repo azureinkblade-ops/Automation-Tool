@@ -385,6 +385,8 @@ def run_cadence(
             reason = prepared.generation_holds.get(key)
             if not reason and item.platform == "tiktok":
                 reason = prepared.tiktok_holds.get(key)
+            if not reason and item.platform == "tiktok":
+                reason = getattr(prepared, "clip_holds", {}).get(key)
             if not reason and not prepared.preflight_ok and prepared.preflight_reason:
                 # Preflight backed off: every media item says why, even one that
                 # no plan keyed by chapter would have reached.
@@ -597,7 +599,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     config = WeekdayCadenceConfig.from_mapping(cfg_data)
     today = now_now(config).date()
     target = parse_iso_date(args.date) if args.date else next_weekday(today)
-    records = load_live_chapter_records(app_root)
+    from tools.weekday_cadence import LiveRecordsUnavailable
+
+    try:
+        records = load_live_chapter_records(app_root)
+    except LiveRecordsUnavailable as exc:
+        message = f"CADENCE_LEDGER_UNAVAILABLE: {exc}"
+        print(message)
+        print(message, file=sys.stderr)
+        return 1
     override_path = Path(args.overrides).resolve() if getattr(args, "overrides", None) else repo / OVERRIDE_RELATIVE
     if args.app_root:
         # Prefer the output repo copy; fall back to the records root if needed.
@@ -664,6 +674,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"rule={item.get('pick_rule') or ''} day={item.get('bank_day')} "
             f"copy={item.get('copy_source') or ''}"
         )
+    # Exit codes: 0 ok; 1 ledger unreadable / media preflight error; 2 no item ready; 3 media preflight failed.
+    media = payload.get("mediaPreflight") or {}
+    if media and media.get("ok") is False:
+        message = f"CADENCE_MEDIA_PREFLIGHT_FAILED: {media.get('reason') or 'unknown'}"
+        print(message)
+        print(message, file=sys.stderr)
+        return 3
+    if not int(summary.get("ready") or 0):
+        message = f"CADENCE_NO_ITEM_READY: ready=0 held={summary.get('held')} awaiting_approval={summary.get('awaiting_approval')}"
+        print(message)
+        print(message, file=sys.stderr)
+        return 2
     return 0
 
 

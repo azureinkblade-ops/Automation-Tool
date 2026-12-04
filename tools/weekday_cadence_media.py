@@ -181,8 +181,15 @@ def _command_looks_like_research(command: str) -> bool:
     return any(marker in text for marker in markers)
 
 
+class ProcessListError(RuntimeError):
+    """The local process list could not be read (error, timeout, empty or unparsable output)."""
+
+
+PROCESS_LIST_UNAVAILABLE = "PROCESS_LIST_UNAVAILABLE"
+
+
 def list_local_processes() -> list[dict[str, Any]]:
-    """Best-effort process list. Never required for tests (they inject a lister)."""
+    """Process list. Raises ProcessListError on any failure: callers treat that as BUSY, never as "no processes"."""
     out: list[dict[str, Any]] = []
     try:
         import subprocess
@@ -192,12 +199,14 @@ def list_local_processes() -> list[dict[str, Any]]:
              "Get-CimInstance Win32_Process | Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress"],
             capture_output=True,
             text=True,
-            timeout=8,
+            timeout=25,
             check=False,
         )
         import json
 
-        payload = json.loads(completed.stdout or "[]")
+        if completed.returncode != 0 or not str(completed.stdout or "").strip():
+            raise ProcessListError(f"exit={completed.returncode} empty={not str(completed.stdout or '').strip()}")
+        payload = json.loads(completed.stdout)
         if isinstance(payload, dict):
             payload = [payload]
         for row in payload or []:
@@ -209,8 +218,10 @@ def list_local_processes() -> list[dict[str, Any]]:
                         "command": str(row.get("CommandLine") or ""),
                     }
                 )
-    except Exception:
-        return []
+    except Exception as exc:
+        raise ProcessListError(f"{type(exc).__name__}:{str(exc)[:120]}") from exc
+    if not out:
+        raise ProcessListError("empty process list")
     return out
 
 
@@ -219,7 +230,10 @@ def research_processes(
     *,
     lister: ProcessLister | None = None,
 ) -> list[dict[str, Any]]:
-    rows = list(processes if processes is not None else (lister or list_local_processes)())
+    try:
+        rows = list(processes if processes is not None else (lister or list_local_processes)())
+    except Exception as exc:  # noqa: BLE001 - an unreadable process list is BUSY, not empty
+        return [{"pid": "unknown", "name": "python.exe", "command": f"{PROCESS_LIST_UNAVAILABLE}|{type(exc).__name__}|{str(exc)[:80]}"}]
     found: list[dict[str, Any]] = []
     for row in rows:
         name = str(row.get("name") or row.get("Name") or "").lower()
@@ -630,6 +644,7 @@ class MediaPreparation:
     tiktok_stills: dict[tuple[str, int], Path] = field(default_factory=dict)
     generation_holds: dict[tuple[str, int], str] = field(default_factory=dict)
     tiktok_holds: dict[tuple[str, int], str] = field(default_factory=dict)
+    clip_holds: dict[tuple[str, int], str] = field(default_factory=dict)
     identity_needed: dict[str, bool] = field(default_factory=dict)
     plans: list[StillPlan] = field(default_factory=list)
     preflight_ok: bool = True
@@ -946,7 +961,11 @@ def prepare_media(
                     still = result.tiktok_stills.get((plan.novel, int(chapter)))
                 if still is None:
                     continue
-                clip = produce_clip(still, novel=plan.novel, chapter=plan.chapter)
+                try:
+                    clip = produce_clip(still, novel=plan.novel, chapter=plan.chapter)
+                except Exception as exc:  # noqa: BLE001 - one failed clip must not lose the manifest for the whole day
+                    result.clip_holds[(plan.novel, int(chapter))] = f"CLIP_PRODUCE_ERROR:{type(exc).__name__}:{redact_command_snippet(exc, 120)}"
+                    continue
                 path = getattr(clip, "path", clip)
                 if isinstance(path, Path) and path.is_file():
                     result.clips[plan.novel] = path

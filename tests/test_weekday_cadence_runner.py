@@ -95,21 +95,18 @@ a lamp still burns. Hundredfold Path ch 148 is up on Patreon, link in bio #webno
     # HA and SF were not in this config; EN/HP only -> 8 items
     assert data["summary"]["expected"] == 8
     # CLI smoke (also dry-run, no GPU)
-    exit_code = main(
-        [
-            "--date",
-            "2026-11-24",
-            "--dry-run",
-            "--root",
-            str(tmp_path),
-            "--app-root",
-            str(tmp_path),
-            "--source-commit",
-            "cli",
-        ]
-    )
-    assert exit_code == 0
-    # 2026-11-24 is Tuesday; no records under tmp app-root -> items held unverified
+    cli_args = ["--date", "2026-11-24", "--dry-run", "--root", str(tmp_path), "--app-root", str(tmp_path), "--source-commit", "cli"]
+    # Intentional change: no ledger DB under the app root is a loud failure (exit 1, no manifest), not a silent "nothing is live".
+    assert main(cli_args) == 1
+    assert not (tmp_path / "daily-social" / "2026-11-24" / "manifest.json").exists()
+    import sqlite3
+    db = sqlite3.connect(str(tmp_path / "automation_state.db"))
+    db.execute("create table chapter_ledger(ledger_key text, abbr text, chapter integer, novel text, title text, payload_json text, updated_at text)")
+    db.execute("insert into chapter_ledger values('EN-1','EN',1,'Eternal Nexus','',?, '')", (json.dumps({"abbr": "EN", "chapter": 1}),))
+    db.commit(); db.close()
+    # Intentional change: a run in which no item is ready exits nonzero (2) after writing the (all held) manifest.
+    exit_code = main(cli_args)
+    assert exit_code == 2    # 2026-11-24 is Tuesday; no records under tmp app-root -> items held unverified
     tuesday = json.loads((tmp_path / "daily-social" / "2026-11-24" / "manifest.json").read_text(encoding="utf-8"))
     assert tuesday["targetWeekday"] == "Tuesday"
     assert all(item["status"] == "held" for item in tuesday["items"])
