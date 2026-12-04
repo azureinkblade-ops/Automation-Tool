@@ -447,7 +447,9 @@ class CadenceClipAdapter:
             key = ""
         cached = self._cache.get(key) if key else None
         if cached is not None and (cached.path is None or Path(cached.path).is_file()):
-            return cached                      # same still + same clip parameters already rendered in this run
+            from dataclasses import replace as _clip_replace
+
+            return _clip_replace(cached, reused_existing=True)   # same still + same clip parameters already rendered in this run
 
         def _run(suffix: str = ""):
             return produce(
@@ -481,6 +483,7 @@ class CadenceClipAdapter:
             path=Path(path) if path else None,
             fallback_used=bool(getattr(result, "fallback_used", False)),
             probe_ok=True if str(getattr(result, "outcome", "")) == "SOCIAL_READY" else None,
+            reused_existing=bool(getattr(result, "reused_existing", False)),
         )
         if key:
             self._cache[key] = clip_result

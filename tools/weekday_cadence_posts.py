@@ -57,6 +57,8 @@ class ClipResult:
     fallback_used: bool = False
     kind: str = ""
     probe_ok: bool | None = None
+    # True for a clip cache hit in this run, or an existing clip the pipeline reused byte-for-byte (not a fresh render).
+    reused_existing: bool = False
     extras: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -192,6 +194,8 @@ def build_tiktok_item(
     status, reason = evaluate_tiktok_clip(clip, config=config, probe=probe)
     item.status = status
     item.hold_reason = reason
+    if getattr(clip, "path", None):
+        item.clip_reused_existing = bool(getattr(clip, "reused_existing", False))
     return item, clip
 
 

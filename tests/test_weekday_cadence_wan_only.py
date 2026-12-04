@@ -140,7 +140,8 @@ def test_adapter_renders_each_unique_input_once_per_run(tmp_path):
     first = adapter(still, novel="EN", chapter=140)
     again = adapter(still)                                        # apply_stage call: no novel/chapter
     copy = adapter(same, novel="HP", chapter=148)                 # identical bytes under another name/novel
-    assert first is again is copy and len(calls) == 1 and adapter.renders == 1
+    assert first.path == again.path == copy.path == clip and len(calls) == 1 and adapter.renders == 1
+    assert first.reused_existing is False and again.reused_existing is True and copy.reused_existing is True   # a cache hit records reused_existing
     adapter(other, novel="HA", chapter=99)
     assert len(calls) == 2                                        # a different still renders
 

@@ -78,11 +78,15 @@ class CadenceItem:
     depiction: str = DEPICTION_UNKNOWN
     visual: str = ""
     identity_review_note: str = ""
+    # TikTok items that carry a produced clip: True when that clip was reused (cache hit / existing clip byte-for-byte), False when rendered fresh.
+    clip_reused_existing: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = self._base_dict()
         if self.identity_review_note:
             data["identity_review_note"] = self.identity_review_note
+        if self.clip_reused_existing is not None:
+            data["clip_reused_existing"] = bool(self.clip_reused_existing)
         return data
 
     def _base_dict(self) -> dict[str, Any]:
@@ -141,6 +145,7 @@ class CadenceItem:
             depiction=str(raw.get("depiction") or DEPICTION_UNKNOWN),
             visual=str(raw.get("visual") or ""),
             identity_review_note=str(raw.get("identity_review_note") or ""),
+            clip_reused_existing=(None if raw.get("clip_reused_existing") in (None, "") else bool(raw.get("clip_reused_existing"))),
         )
 
 

@@ -725,6 +725,8 @@ class ChapterClipResult:
     frame_probe: Dict[str, Any] = field(default_factory=dict)  # ffprobe -count_frames of the raw and presented mp4
     video_creates_identity_canon: bool = VIDEO_CREATES_IDENTITY_CANON
     wiring_version: str = WIRING_VERSION
+    # True when the pipeline returned an existing clip byte-for-byte (idempotency store hit) instead of rendering a new one.
+    reused_existing: bool = False
 
     @property
     def ready(self) -> bool:
@@ -798,6 +800,7 @@ def clip_result_metadata(cfg: ChapterVideoConfig, clip: ChapterClipResult) -> Di
         "social_status": clip.outcome,
         "social_hold": bool(clip.social_hold),
         "hold_reason": clip.hold_reason or "",
+        "reused_existing": bool(clip.reused_existing),
         **extra,
     }
 
@@ -1015,6 +1018,7 @@ def _produce_chapter_clip_inner(
                     frame_count=int(getattr(info, "frame_count", 0) or 0),
                     looped=looped,
                     presentation_retry=str(rd.get("presentation_retry") or ""),
+                    reused_existing=bool(rd.get("reused_existing")),
                     frame_probe=dict(guard.probes),
                     attempts=attempts,
                     comfy=comfy.reason,
