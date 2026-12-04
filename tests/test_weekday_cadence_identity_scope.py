@@ -14,6 +14,7 @@ import pytest
 from tools import identity_preservation as ip
 from tools.weekday_cadence_stills import (
     IDENTITY_NOTE_REVIEW,
+    IDENTITY_NOTE_NOT_GOVERNED_SKIPPED,
     IDENTITY_NOTE_SCENERY_SKIPPED,
     STILL_SIZE_FB_IG,
     STILL_SIZE_TIKTOK,
@@ -45,7 +46,18 @@ def test_scenery_only_skips_the_lead_identity_check_and_records_it(monkeypatch):
         res = ip.enforce_identity_acceptance("a.png", path_id="V2:main_posts:generate_promo_image_v2")
     assert res.auto_accept_allowed and res.decision == "BYPASS"
     assert calls == []  # the lead-character check never ran
-    assert notes and notes[0].startswith(IDENTITY_NOTE_SCENERY_SKIPPED)
+    assert notes and notes[0].startswith(IDENTITY_NOTE_NOT_GOVERNED_SKIPPED)   # label only: not a governed character (may show a person)
+    assert not notes[0].startswith(IDENTITY_NOTE_SCENERY_SKIPPED)
+
+
+def test_true_scenery_evidence_keeps_the_scenery_label(monkeypatch):
+    calls = []
+    monkeypatch.setattr(ip, "enforce_identity_acceptance", _fake_gate_original(calls))
+    notes = []
+    with cadence_identity_acceptance_scope(depiction="not_governed", notes=notes, scenery=True):
+        res = ip.enforce_identity_acceptance("a.png", path_id="V2:main_posts:generate_promo_image_v2")
+    assert res.auto_accept_allowed and res.decision == "BYPASS" and calls == []     # same behavior as the not-governed case
+    assert notes[0].startswith(IDENTITY_NOTE_SCENERY_SKIPPED)
 
 
 def test_governed_depiction_keeps_the_image_and_records_a_review_note(monkeypatch):
@@ -96,7 +108,7 @@ def _fake_promo(tmp_calls, gate_error_cls=_Block):
     return generate
 
 
-@pytest.mark.parametrize("depiction,expect_note", [("not_governed", IDENTITY_NOTE_SCENERY_SKIPPED), ("governed", IDENTITY_NOTE_REVIEW)])
+@pytest.mark.parametrize("depiction,expect_note", [("not_governed", IDENTITY_NOTE_NOT_GOVERNED_SKIPPED), ("governed", IDENTITY_NOTE_REVIEW)])
 def test_generate_cadence_still_keeps_image_when_social_approves(tmp_path, monkeypatch, depiction, expect_note):
     monkeypatch.setattr(ip, "enforce_identity_acceptance", _fake_gate_original([]))
     calls, notes = [], []

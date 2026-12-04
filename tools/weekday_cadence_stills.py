@@ -216,7 +216,8 @@ def override_main_posts_resolution(size: tuple[int, int]) -> Iterator[None]:
         main_posts.build_main_posts_generation_spec = original
 
 
-IDENTITY_NOTE_SCENERY_SKIPPED = "IDENTITY_CHECK_SKIPPED:SCENERY_ONLY"
+IDENTITY_NOTE_SCENERY_SKIPPED = "IDENTITY_CHECK_SKIPPED:SCENERY_ONLY"                 # structured evidence says the still is true scenery
+IDENTITY_NOTE_NOT_GOVERNED_SKIPPED = "IDENTITY_CHECK_SKIPPED:NOT_GOVERNED_DEPICTION"   # not a governed character; may still show a person
 IDENTITY_NOTE_REVIEW = "IDENTITY_REVIEW_NOTE"
 
 
@@ -225,6 +226,7 @@ def cadence_identity_acceptance_scope(
     *,
     depiction: str,
     notes: list[str] | None = None,
+    scenery: bool = False,
 ) -> Iterator[None]:
     """Cadence-only handling of the V2 identity acceptance check (Social approves media itself).
 
@@ -233,7 +235,9 @@ def cadence_identity_acceptance_scope(
     novel's lead (kael_veyra, liang, kai, jarek) even when the structured intent is ENVIRONMENT_ONLY, and
     the spec carries no lead contract, so the check fails closed. Inside this scope only:
 
-    * structured not-governed / scenery-only depiction: the lead-character check is skipped (recorded).
+    * structured not-governed depiction: the lead-character check is skipped and recorded as NOT_GOVERNED_DEPICTION (the still may
+      show a person who is not a governed character).  Only when the caller passes ``scenery=True`` (structured scenery evidence)
+      is the note labelled SCENERY_ONLY.  The behavior is the same either way; only the label differs.
     * governed depiction: the check still runs and is written to its sidecar, but the image is kept in place
       (no quarantine move) and the block is recorded as an identity-review note instead of raising.
 
@@ -247,9 +251,11 @@ def cadence_identity_acceptance_scope(
 
     def scoped(image_path, *, path_id, error_cls=None, **kwargs):
         if str(depiction or "").strip() == DEPICTION_NOT_GOVERNED:
-            sink.append(f"{IDENTITY_NOTE_SCENERY_SKIPPED}:{path_id}")
+            note = IDENTITY_NOTE_SCENERY_SKIPPED if scenery else IDENTITY_NOTE_NOT_GOVERNED_SKIPPED
+            sink.append(f"{note}:{path_id}")
             return ip.IdentityGateResult(
-                "NO", "BYPASS", True, False, "CADENCE_SCENERY_ONLY", path_id, str(image_path or "")
+                "NO", "BYPASS", True, False,
+                "CADENCE_SCENERY_ONLY" if scenery else "CADENCE_NOT_GOVERNED_DEPICTION", path_id, str(image_path or "")
             )
         kwargs["quarantine"] = False
         try:
