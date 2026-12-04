@@ -18,6 +18,13 @@ from tools import identity_preservation as ip
 FLAG = "ENABLE_IDENTITY_PRESERVATION"
 
 
+@pytest.fixture(autouse=True)
+def _social_approval_off(monkeypatch):
+    # These tests pin the strict hold behavior; the release-path social_approves_identity scope (default ON) is covered in
+    # tests/test_release_identity_scope.py. Intentional change: switch pinned OFF here.
+    monkeypatch.setenv("CADENCE_SOCIAL_APPROVES_IDENTITY", "0")
+
+
 def _png(folder: Path, name: str, tag: bytes = b"X") -> Path:
     p = folder / name
     p.write_bytes(b"\x89PNG\r\n\x1a\n" + tag * 40)
