@@ -11,19 +11,32 @@ swaps it into ``daily-social/<date>`` when the whole pack passes:
 A pack that already exists and passes is left alone unless --force. A pack that exists but fails is replaced only by a passing build, and the
 old one is kept as ``<date>-prev-<run>``. Any partial/held/failed build exits non-zero and leaves the live pack untouched.
 
+A pack with ``APPROVED.json`` (who, when, manifest sha) is never rebuilt or swapped without --force, even if validation later fails. In that
+case the run logs ``approved_pack_failed_validation`` and exits non-zero. ``--approve DATE --by NAME`` and ``--unapprove DATE`` write or
+remove the marker and record the action in the status file.
+
+At startup, if ``<date>`` is missing, a finished staging pack that passed validation is restored (preferred), otherwise the newest
+``<date>-prev-<run>`` is restored, and the recovery is logged. Cleanup keeps the newest 2 ``-prev-`` folders per date and deletes staging
+folders older than 3 days that never got swapped in. Live packs and any pack with ``APPROVED.json`` are never deleted.
+
 Layout: the runner writes ``<root>/daily-social/<date>``, so staging is ``daily-social/<date>.staging-<run>`` used as the runner's --root; the
 finished pack is ``daily-social/<date>.staging-<run>/daily-social/<date>`` and is renamed into place (manifest media paths are relative).
 
-Exit codes: 0 ok / skipped / another run active; 1 partial, held or failed; 4 refused (today or earlier); 5 GPU_BUSY (preflight kept refusing
-for the whole retry budget: every 15 min for up to 4 h).
+The scheduled task should run the thin CRLF wrapper ``grok-jobs/daily_pack_build.py``, which imports ``tools.daily_pack_build.main`` (use
+``write_task_wrapper`` to emit it).
+
+Exit codes: 0 ok / skipped / another run active; 1 partial, held, failed, or approved_pack_failed_validation; 4 refused (today or earlier);
+5 GPU_BUSY (preflight kept refusing for the whole retry budget: every 15 min for up to 4 h).
 
 Files (all under grok-jobs/): daily_pack_build_log.json (run history), daily_pack_build_status.json (last run, last success date, next
-expected run, dates still missing in the window, missed-run markers), daily_pack_build.lock.
+expected run, dates still missing in the window, missed-run markers, approved packs), daily_pack_build.lock.
 
-    python daily_pack_build.py --next 4                      # scheduled use
+    python daily_pack_build.py --next 5                      # scheduled use
     python daily_pack_build.py --date 2026-12-08 --date 2026-12-09
+    python daily_pack_build.py --approve 2026-12-08 --by Research
+    python daily_pack_build.py --unapprove 2026-12-08
     python daily_pack_build.py --status                      # refresh the status file only
-    python daily_pack_build.py --next 4 --dry-run            # plan only, nothing written
+    python daily_pack_build.py --next 5 --dry-run            # plan only, nothing written
 """
 from __future__ import annotations
 
@@ -32,6 +45,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -50,14 +64,40 @@ GPU_RETRY_MAX_SECONDS = 4 * 60 * 60
 RUN_SLOTS = ((1, 0), (5, 0))  # local times of the scheduled triggers
 MISSED_GRACE_SECONDS = 30 * 60
 DEFAULT_MIN_DATE = "2026-12-07"  # first day of the bank; earlier dates are never "missing"
+DEFAULT_WINDOW_DAYS = 5  # --next 5 covers through next week's Friday
 STILL_EXT = {".png", ".jpg", ".jpeg", ".webp"}
 CLIP_EXT = {".mp4", ".mov", ".webm", ".mkv"}
 GPU_BUSY_MARKERS = ("GPU_PREFLIGHT:RESEARCH_PROCESS_RUNNING", "GPU_PREFLIGHT:PORT_", "PROCESS_LIST_UNAVAILABLE")
 RUNNER_TIMEOUT_SECONDS = 3 * 60 * 60
 LOCK_STALE_SECONDS = 12 * 60 * 60
 LOG_KEEP = 300
+APPROVED_NAME = "APPROVED.json"
+PREV_KEEP = 2
+STAGING_MAX_AGE_DAYS = 3
 
 EXIT_OK, EXIT_FAILED, EXIT_REFUSED, EXIT_GPU_BUSY = 0, 1, 4, 5
+
+DATE_DIR_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})$")
+PREV_DIR_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-prev-(.+)$")
+STAGING_DIR_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.staging-(.+)$")
+
+WRAPPER_SOURCE = "\n".join([
+    '"""Thin entry point for the AzureInkbladeDailyPack task. Implementation: tools/daily_pack_build.py."""',
+    "from __future__ import annotations",
+    "",
+    "import sys",
+    "from pathlib import Path",
+    "",
+    "_ROOT = Path(__file__).resolve().parents[1]",
+    "if str(_ROOT) not in sys.path:",
+    "    sys.path.insert(0, str(_ROOT))",
+    "",
+    "from tools.daily_pack_build import main",
+    "",
+    'if __name__ == "__main__":',
+    "    raise SystemExit(main())",
+    "",
+])
 
 
 # ---------------------------------------------------------------- small helpers
@@ -173,6 +213,17 @@ def pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
+
+
+def write_task_wrapper(path: Path) -> Path:
+    """Write the thin CRLF grok-jobs entry point that imports tools.daily_pack_build.main (UTF-8, no BOM)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = WRAPPER_SOURCE.replace("\r\n", "\n").replace("\n", "\r\n")
+    if not text.endswith("\r\n"):
+        text += "\r\n"
+    path.write_bytes(text.encode("utf-8"))
+    return path
 
 
 # ---------------------------------------------------------------- source commit
@@ -354,6 +405,38 @@ def looks_gpu_busy(manifest: Mapping[str, Any] | None, output_text: str) -> str 
     return None
 
 
+# ---------------------------------------------------------------- approval
+def approval_marker(pack: Path) -> Path:
+    return Path(pack) / APPROVED_NAME
+
+
+def read_approval(pack: Path) -> dict[str, Any] | None:
+    """Return the approval record, or a fail-closed stub if the marker exists but is unreadable. None if absent."""
+    path = approval_marker(pack)
+    if not path.is_file():
+        return None
+    data = _read_json(path)
+    if isinstance(data, dict) and data.get("manifestSha256") is not None and data.get("by"):
+        return data
+    return {"by": "unknown", "when": None, "manifestSha256": "", "invalid": True}
+
+
+def approval_problems(pack: Path, approval: Mapping[str, Any],
+                      probe: Callable[[Path], float | None] | None = None) -> list[str]:
+    """Empty if the approved pack still matches its marker and passes validation."""
+    reasons: list[str] = []
+    if approval.get("invalid"):
+        reasons.append("APPROVED_MARKER_UNREADABLE")
+    check = validate_pack(pack, probe)
+    reasons.extend(check["reasons"])
+    manifest = Path(pack) / "manifest.json"
+    actual = sha256_file(manifest) if manifest.is_file() else ""
+    expected = str(approval.get("manifestSha256") or "").lower()
+    if not actual or actual.lower() != expected:
+        reasons.append(f"APPROVED_MANIFEST_SHA_MISMATCH:expected={expected or 'EMPTY'}:actual={actual or 'EMPTY'}")
+    return reasons
+
+
 # ---------------------------------------------------------------- the builder
 class PackBuilder:
     def __init__(self, root: str | os.PathLike[str] | None = None, *,
@@ -439,6 +522,13 @@ class PackBuilder:
         except FileNotFoundError:
             pass
 
+    def _mtime(self, path: Path) -> dt.datetime:
+        now = self.now()
+        stamp = dt.datetime.fromtimestamp(path.stat().st_mtime)
+        if now.tzinfo is not None and stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=now.tzinfo)
+        return stamp
+
     # -- status / log
     def pack_passes(self, date: str) -> dict[str, Any]:
         pack = self.social / date
@@ -448,6 +538,26 @@ class PackBuilder:
 
     def missing_dates(self, window: Sequence[str]) -> list[str]:
         return [d for d in window if not self.pack_passes(d)["ok"]]
+
+    def list_approved(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        if not self.social.is_dir():
+            return out
+        for child in sorted(self.social.iterdir()):
+            if child.is_dir() and DATE_DIR_RE.match(child.name):
+                rec = read_approval(child)
+                if rec:
+                    item = dict(rec)
+                    item["date"] = child.name
+                    out.append(item)
+        return out
+
+    def approved_failed_validation(self) -> list[str]:
+        failed: list[str] = []
+        for rec in self.list_approved():
+            if approval_problems(self.social / rec["date"], rec, self.probe):
+                failed.append(rec["date"])
+        return failed
 
     def write_status(self, **fields: Any) -> dict[str, Any]:
         prev = _read_json(self.status_path, {}) or {}
@@ -459,10 +569,12 @@ class PackBuilder:
         status["expectedRunSlots"] = [f"{h:02d}:{m:02d}" for h, m in RUN_SLOTS]
         status["missedSlots"] = missed_slots(status.get("lastRunAt"), now)
         status["missed"] = bool(status["missedSlots"])
+        status["approvedPacks"] = self.list_approved()
+        status["approvedFailedValidation"] = self.approved_failed_validation()
         _write_json(self.status_path, status)
         return status
 
-    def refresh_status(self, window_days: int = 4) -> dict[str, Any]:
+    def refresh_status(self, window_days: int = DEFAULT_WINDOW_DAYS) -> dict[str, Any]:
         """Read-only evaluation: recompute missing dates and the missed marker without building."""
         window = window_dates(self.now().date(), window_days, self.min_date)
         return self.write_status(windowDates=window, missingDates=self.missing_dates(window), windowDays=window_days)
@@ -472,6 +584,165 @@ class PackBuilder:
         entries = data.get("entries") if isinstance(data, dict) and isinstance(data.get("entries"), list) else []
         entries.append(record)
         _write_json(self.log_path, {"entries": entries[-LOG_KEEP:]})
+
+    # -- approval commands
+    def approve(self, date: str, by: str, *, force: bool = False) -> int:
+        try:
+            parse_date(date)
+        except ValueError:
+            _say(f"approve {date}: BAD_DATE")
+            return EXIT_FAILED
+        by = str(by or "").strip()
+        if not by:
+            _say("approve requires --by")
+            return EXIT_FAILED
+        if not self.acquire_lock():
+            self.append_log({"action": "approve", "date": date, "by": by, "result": "approve_locked",
+                             "when": _iso(self.now())})
+            _say("another run is active; approve not written")
+            return EXIT_FAILED
+        try:
+            pack = self.social / date
+            record: dict[str, Any] = {"action": "approve", "date": date, "by": by, "when": _iso(self.now())}
+            if not pack.is_dir():
+                record.update(result="approve_failed", reasons=["PACK_MISSING"])
+                code = EXIT_FAILED
+            else:
+                check = validate_pack(pack, self.probe)
+                if not check["ok"] and not force:
+                    record.update(result="approve_failed", reasons=["PACK_FAILED_VALIDATION", *check["reasons"][:20]])
+                    code = EXIT_FAILED
+                elif not (pack / "manifest.json").is_file():
+                    record.update(result="approve_failed", reasons=["MANIFEST_MISSING"])
+                    code = EXIT_FAILED
+                else:
+                    rec = {"date": date, "by": by, "when": record["when"],
+                           "manifestSha256": sha256_file(pack / "manifest.json")}
+                    _write_json(approval_marker(pack), rec)
+                    record.update(result="approved", **rec)
+                    code = EXIT_OK
+            self.append_log(record)
+            self.write_status(lastApprovalAction=record)
+            _say(f"{date}: {record['result']}")
+            return code
+        finally:
+            self.release_lock()
+
+    def unapprove(self, date: str) -> int:
+        try:
+            parse_date(date)
+        except ValueError:
+            _say(f"unapprove {date}: BAD_DATE")
+            return EXIT_FAILED
+        if not self.acquire_lock():
+            self.append_log({"action": "unapprove", "date": date, "result": "unapprove_locked",
+                             "when": _iso(self.now())})
+            _say("another run is active; unapprove not written")
+            return EXIT_FAILED
+        try:
+            marker = approval_marker(self.social / date)
+            existed = marker.is_file()
+            if existed:
+                marker.unlink()
+            record = {"action": "unapprove", "date": date, "when": _iso(self.now()),
+                      "result": "unapproved" if existed else "already_unapproved"}
+            self.append_log(record)
+            self.write_status(lastApprovalAction=record)
+            _say(f"{date}: {record['result']}")
+            return EXIT_OK
+        finally:
+            self.release_lock()
+
+    # -- crash recovery and cleanup
+    def recover_orphans(self) -> list[dict[str, Any]]:
+        """If a live date folder is missing, restore a finished passing staging pack, else the newest -prev-."""
+        actions: list[dict[str, Any]] = []
+        if not self.social.is_dir():
+            return actions
+        prevs: dict[str, list[Path]] = {}
+        stagings: dict[str, list[Path]] = {}
+        for child in self.social.iterdir():
+            if not child.is_dir():
+                continue
+            matched = PREV_DIR_RE.match(child.name)
+            if matched:
+                prevs.setdefault(matched.group(1), []).append(child)
+                continue
+            matched = STAGING_DIR_RE.match(child.name)
+            if matched:
+                stagings.setdefault(matched.group(1), []).append(child)
+        for date in sorted(set(prevs) | set(stagings)):
+            live = self.social / date
+            if live.exists():
+                continue
+            staged_ok: list[Path] = []
+            for stage in stagings.get(date, []):
+                pack = stage / "daily-social" / date
+                if pack.is_dir() and validate_pack(pack, self.probe)["ok"]:
+                    staged_ok.append(stage)
+            staged_ok.sort(key=lambda p: (p.name, self._mtime(p)), reverse=True)
+            if staged_ok:
+                src = staged_ok[0]
+                pack = src / "daily-social" / date
+                try:
+                    os.replace(pack, live)
+                    shutil.rmtree(src, ignore_errors=True)
+                    actions.append({"date": date, "result": "restored_from_staging", "from": src.name})
+                except OSError as exc:
+                    actions.append({"date": date, "result": "restore_failed", "from": src.name, "error": str(exc)})
+                continue
+            candidates = sorted(prevs.get(date, []), key=lambda p: (p.name, self._mtime(p)), reverse=True)
+            if not candidates:
+                continue
+            src = candidates[0]
+            try:
+                os.replace(src, live)
+                actions.append({"date": date, "result": "restored_from_prev", "from": src.name})
+            except OSError as exc:
+                actions.append({"date": date, "result": "restore_failed", "from": src.name, "error": str(exc)})
+        return actions
+
+    def cleanup(self) -> list[dict[str, Any]]:
+        """Keep the newest 2 -prev- folders per date; delete staging older than 3 days. Never delete live or approved packs."""
+        actions: list[dict[str, Any]] = []
+        if not self.social.is_dir():
+            return actions
+        cutoff = self.now() - dt.timedelta(days=STAGING_MAX_AGE_DAYS)
+        prevs: dict[str, list[Path]] = {}
+        for child in list(self.social.iterdir()):
+            if not child.is_dir():
+                continue
+            if DATE_DIR_RE.match(child.name):
+                continue  # live pack
+            matched = STAGING_DIR_RE.match(child.name)
+            if matched:
+                staged = child / "daily-social" / matched.group(1)
+                if read_approval(child) or read_approval(staged):
+                    continue
+                if self._mtime(child) < cutoff:
+                    try:
+                        shutil.rmtree(child)
+                        actions.append({"action": "deleted_staging", "path": child.name})
+                    except OSError as exc:
+                        actions.append({"action": "delete_failed", "path": child.name, "error": str(exc)})
+                continue
+            matched = PREV_DIR_RE.match(child.name)
+            if matched:
+                prevs.setdefault(matched.group(1), []).append(child)
+        for folders in prevs.values():
+            protected = [p for p in folders if read_approval(p)]
+            others = [p for p in folders if p not in protected]
+            others.sort(key=lambda p: (p.name, self._mtime(p)), reverse=True)
+            for path in others[PREV_KEEP:]:
+                if DATE_DIR_RE.match(path.name) or read_approval(path):
+                    continue
+                try:
+                    shutil.rmtree(path)
+                    actions.append({"action": "deleted_prev", "path": path.name})
+                except OSError as exc:
+                    actions.append({"action": "delete_failed", "path": path.name, "error": str(exc)})
+            _ = protected  # kept regardless of age or count
+        return actions
 
     # -- one date
     def build_date(self, date: str, *, force: bool, source: dict[str, Any], budget: dict[str, Any]) -> dict[str, Any]:
@@ -489,6 +760,15 @@ class PackBuilder:
             result.update(result="failed", reasons=["WEEKEND_DATE (the runner only builds weekdays)"])
             return result
         target = self.social / date
+        approval = read_approval(target) if target.is_dir() else None
+        if approval and not force:
+            problems = approval_problems(target, approval, self.probe)
+            result["approval"] = {k: approval.get(k) for k in ("by", "when", "manifestSha256")}
+            if not problems:
+                result.update(result="skipped_approved", reasons=[])
+                return result
+            result.update(result="approved_pack_failed_validation", reasons=problems[:60])
+            return result
         if target.is_dir() and not force:
             check = validate_pack(target, self.probe)
             if check["ok"]:
@@ -563,7 +843,12 @@ class PackBuilder:
         if dry_run:
             for d in planned:
                 state = self.pack_passes(d)
-                _say(f"{d}: {'passes (would skip)' if state['ok'] and not force else 'would build'}")
+                approved = read_approval(self.social / d)
+                if approved and not force:
+                    label = "approved (would skip)" if not approval_problems(self.social / d, approved, self.probe) else "approved, failed validation (would not swap)"
+                else:
+                    label = "passes (would skip)" if state["ok"] and not force else "would build"
+                _say(f"{d}: {label}")
             return EXIT_OK
         if not self.acquire_lock():
             self.append_log({"startedAt": _iso(started), "finishedAt": _iso(self.now()), "result": "skipped_locked",
@@ -571,7 +856,7 @@ class PackBuilder:
             _say("another run is active; nothing to do")
             return EXIT_OK
         record: dict[str, Any] = {"startedAt": _iso(started), "args": {"dates": list(dates), "next": next_n, "force": force},
-                                  "plannedDates": planned, "results": []}
+                                  "plannedDates": planned, "results": [], "recoveries": [], "cleanup": []}
         prev_status = _read_json(self.status_path, {}) or {}
         record["missedSlotsBeforeThisRun"] = missed_slots(prev_status.get("lastRunAt"), started)
         try:
@@ -580,13 +865,19 @@ class PackBuilder:
             source = git_state(self.root, self.git)
             record.update(sourceCommit=source["sourceCommit"], head=source["head"], dirty=source["dirty"],
                           dirtyFiles=source["dirtyFiles"][:50])
+            record["recoveries"] = self.recover_orphans()
+            for rec in record["recoveries"]:
+                _say(f"recovery {rec['date']}: {rec['result']}")
             budget: dict[str, Any] = {"started": None, "exhausted": False}
             for date in planned:
                 res = self.build_date(date, force=force, source=source, budget=budget)
                 record["results"].append(res)
                 _say(f"{date}: {res['result']} {res.get('reasons') or ''}")
+            record["cleanup"] = self.cleanup()
             outcomes = {r["result"] for r in record["results"]}
-            if "gpu_busy" in outcomes or "not_attempted" in outcomes:
+            if "approved_pack_failed_validation" in outcomes:
+                code, reason = EXIT_FAILED, "APPROVED_PACK_FAILED_VALIDATION"
+            elif "gpu_busy" in outcomes or "not_attempted" in outcomes:
                 code, reason = EXIT_GPU_BUSY, "GPU_BUSY"
             elif outcomes & {"partial", "failed"}:
                 code, reason = EXIT_FAILED, "PARTIAL_OR_FAILED"
@@ -603,12 +894,14 @@ class PackBuilder:
         finished = self.now()
         record["finishedAt"] = _iso(finished)
         self.append_log(record)
-        window = window_dates(finished.date(), max(next_n, 4), self.min_date)
+        window_days = next_n if next_n > 0 else DEFAULT_WINDOW_DAYS
+        window = window_dates(finished.date(), window_days, self.min_date)
         missing = self.missing_dates(window)
         fields: dict[str, Any] = dict(
             state="idle", lastRunAt=_iso(started), lastRunFinishedAt=_iso(finished), lastResult=record["reason"], lastExit=code,
             lastSourceCommit=record.get("sourceCommit"), lastResults=[{"date": r["date"], "result": r["result"]} for r in record["results"]],
-            windowDays=max(next_n, 4), windowDates=window, missingDates=missing,
+            lastRecoveries=record.get("recoveries") or [], lastCleanup=record.get("cleanup") or [],
+            windowDays=window_days, windowDates=window, missingDates=missing,
             waitingFor=None, gpuBusy=None)
         if code == EXIT_OK:
             fields.update(lastSuccessAt=_iso(finished), lastSuccessDate=finished.date().isoformat())
@@ -620,22 +913,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--date", action="append", default=[], help="build this date (YYYY-MM-DD); repeatable, built in order")
     ap.add_argument("--next", type=int, default=0, dest="next_n", help="build the missing dates among the next N weekdays, one at a time")
-    ap.add_argument("--force", action="store_true", help="allow today/past dates and rebuild a passing pack (old one kept as -prev-)")
-    ap.add_argument("--status", action="store_true", help="refresh the status file (missing dates, missed marker) and exit")
+    ap.add_argument("--force", action="store_true", help="allow today/past dates, rebuild a passing or approved pack (old one kept as -prev-), or approve a pack that fails validation")
+    ap.add_argument("--status", action="store_true", help="refresh the status file (missing dates, missed marker, approvals) and exit")
+    ap.add_argument("--approve", metavar="DATE", help="write APPROVED.json for an existing pack (requires --by)")
+    ap.add_argument("--unapprove", metavar="DATE", help="remove APPROVED.json for a date")
+    ap.add_argument("--by", default=None, help="name recorded with --approve")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--min-date", default=DEFAULT_MIN_DATE, help="first date --next may consider (default: first bank day)")
     ap.add_argument("--root", default=None)
     ap.add_argument("--gpu-retry-minutes", type=float, default=GPU_RETRY_INTERVAL_SECONDS / 60)
     ap.add_argument("--gpu-retry-max-hours", type=float, default=GPU_RETRY_MAX_SECONDS / 3600)
     args = ap.parse_args(argv)
+    if args.approve and args.unapprove:
+        ap.error("use only one of --approve / --unapprove")
+    if args.approve and not (args.by or "").strip():
+        ap.error("--approve requires --by")
     builder = PackBuilder(args.root, min_date=args.min_date or None, gpu_retry_interval=args.gpu_retry_minutes * 60,
                           gpu_retry_max=args.gpu_retry_max_hours * 3600)
     if args.status:
-        status = builder.refresh_status(args.next_n or 4)
+        status = builder.refresh_status(args.next_n or DEFAULT_WINDOW_DAYS)
         _say(json.dumps(status, indent=2))
         return EXIT_OK
+    if args.approve:
+        return builder.approve(args.approve, args.by, force=args.force)
+    if args.unapprove:
+        return builder.unapprove(args.unapprove)
     if not args.date and args.next_n <= 0:
-        ap.error("give --date D (repeatable) or --next N")
+        ap.error("give --date D (repeatable) or --next N, or --approve / --unapprove / --status")
     return builder.run(dates=args.date, next_n=args.next_n, force=args.force, dry_run=args.dry_run)
 
 

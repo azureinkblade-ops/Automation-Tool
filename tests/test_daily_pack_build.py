@@ -395,3 +395,292 @@ def test_weekend_date_is_not_attempted(env):
     root, _, make = env
     b, runner = make()
     assert b.run(dates=["2026-12-12"]) == 1 and runner.calls == []
+
+
+def approve_pack(pack, by="Research", when="2026-12-03T22:00:00-07:00"):
+    manifest = pack / "manifest.json"
+    rec = {"date": pack.name, "by": by, "when": when,
+           "manifestSha256": hashlib.sha256(manifest.read_bytes()).hexdigest()}
+    (pack / "APPROVED.json").write_text(json.dumps(rec))
+    return rec
+
+
+def test_window_of_five_covers_next_friday():
+    assert dpb.window_dates(dt.date(2026, 12, 3), 5, "2026-12-07") == [
+        "2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11",
+    ]
+
+
+def test_approved_passing_pack_is_not_rebuilt(env):
+    root, _, make = env
+    live = root / "daily-social" / "2026-12-08"
+    write_pack(live, "2026-12-08", tag="old")
+    rec = approve_pack(live)
+    b, runner = make()
+    assert b.run(dates=["2026-12-08"]) == 0
+    assert runner.calls == []
+    entry = log(root)[-1]["results"][0]
+    assert entry["result"] == "skipped_approved"
+    assert (live / "media" / "EN-still-src.png").read_bytes().startswith(b"png-old")
+    st = status(root)
+    assert st["approvedPacks"][0]["by"] == "Research"
+    assert st["approvedPacks"][0]["manifestSha256"] == rec["manifestSha256"]
+    assert st["approvedFailedValidation"] == []
+
+
+def test_approved_pack_failed_validation_is_not_swapped(env):
+    root, _, make = env
+    live = root / "daily-social" / "2026-12-08"
+    write_pack(live, "2026-12-08", tag="old")
+    approve_pack(live)
+    (live / "media" / "clip.mp4").unlink()
+    before = {p.relative_to(live): p.read_bytes() for p in live.rglob("*") if p.is_file()}
+    b, runner = make()
+    assert b.run(dates=["2026-12-08"]) == 1
+    assert runner.calls == []
+    after = {p.relative_to(live): p.read_bytes() for p in live.rglob("*") if p.is_file()}
+    assert before == after
+    assert not [p for p in (root / "daily-social").iterdir() if "-prev-" in p.name or ".staging-" in p.name]
+    entry = log(root)[-1]
+    assert entry["reason"] == "APPROVED_PACK_FAILED_VALIDATION" and entry["exit"] == 1
+    assert entry["results"][0]["result"] == "approved_pack_failed_validation"
+    assert any("MEDIA_MISSING" in r for r in entry["results"][0]["reasons"])
+    assert status(root)["approvedFailedValidation"] == ["2026-12-08"]
+    assert status(root)["lastResult"] == "APPROVED_PACK_FAILED_VALIDATION"
+
+
+def test_approved_manifest_sha_mismatch_is_not_swapped(env):
+    root, _, make = env
+    live = root / "daily-social" / "2026-12-08"
+    write_pack(live, "2026-12-08", tag="old")
+    approve_pack(live)
+    manifest = json.loads((live / "manifest.json").read_text())
+    manifest["sourceCommit"] = "changed"
+    (live / "manifest.json").write_text(json.dumps(manifest))
+    b, runner = make()
+    assert b.run(dates=["2026-12-08"]) == 1 and runner.calls == []
+    reasons = log(root)[-1]["results"][0]["reasons"]
+    assert any("APPROVED_MANIFEST_SHA_MISMATCH" in r for r in reasons)
+    assert json.loads((live / "manifest.json").read_text())["sourceCommit"] == "changed"
+
+
+def test_force_rebuilds_approved_pack_and_moves_marker_to_prev(env):
+    root, _, make = env
+    live = root / "daily-social" / "2026-12-08"
+    write_pack(live, "2026-12-08", tag="old")
+    approve_pack(live, by="Ada")
+    b, runner = make()
+    assert b.run(dates=["2026-12-08"], force=True) == 0
+    assert len(runner.calls) == 1
+    prevs = [p for p in (root / "daily-social").iterdir() if "-prev-" in p.name]
+    assert len(prevs) == 1
+    assert (prevs[0] / "APPROVED.json").is_file()
+    assert json.loads((prevs[0] / "APPROVED.json").read_text())["by"] == "Ada"
+    assert not (live / "APPROVED.json").exists()
+    assert (live / "media" / "EN-still-src.png").read_bytes().startswith(b"png-v1")
+    assert status(root)["approvedPacks"] == []
+
+
+def test_approve_and_unapprove_write_status(env):
+    root, _, make = env
+    live = root / "daily-social" / "2026-12-08"
+    write_pack(live, "2026-12-08")
+    b, _ = make()
+    assert b.approve("2026-12-08", "Research") == 0
+    rec = json.loads((live / "APPROVED.json").read_text())
+    assert rec["by"] == "Research" and rec["date"] == "2026-12-08" and rec["when"]
+    assert rec["manifestSha256"] == hashlib.sha256((live / "manifest.json").read_bytes()).hexdigest()
+    st = status(root)
+    assert st["lastApprovalAction"]["result"] == "approved"
+    assert st["approvedPacks"][0]["by"] == "Research"
+    assert b.unapprove("2026-12-08") == 0
+    assert not (live / "APPROVED.json").exists()
+    assert status(root)["approvedPacks"] == []
+    assert status(root)["lastApprovalAction"]["result"] == "unapproved"
+    assert b.unapprove("2026-12-08") == 0  # idempotent
+    assert log(root)[-1]["result"] == "already_unapproved"
+
+
+def test_approve_refuses_missing_and_failing_pack(env):
+    root, _, make = env
+    b, _ = make()
+    assert b.approve("2026-12-08", "Research") == 1
+    write_pack(root / "daily-social" / "2026-12-08", "2026-12-08", held=1)
+    assert b.approve("2026-12-08", "Research") == 1
+    assert not (root / "daily-social" / "2026-12-08" / "APPROVED.json").exists()
+    assert "PACK_FAILED_VALIDATION" in log(root)[-1]["reasons"]
+
+
+def test_approve_requires_by_on_cli(env):
+    with pytest.raises(SystemExit):
+        dpb.main(["--approve", "2026-12-08"])
+
+
+def test_approve_cli_roundtrip(env, monkeypatch):
+    root, _, make = env
+    write_pack(root / "daily-social" / "2026-12-08", "2026-12-08")
+    make()  # ensure dirs
+    monkeypatch.setattr(dpb, "default_probe_duration", lambda p: float(p.read_bytes().split(b"-")[1]))
+    assert dpb.main(["--root", str(root), "--approve", "2026-12-08", "--by", "Ada"]) == 0
+    assert json.loads((root / "daily-social" / "2026-12-08" / "APPROVED.json").read_text())["by"] == "Ada"
+    assert dpb.main(["--root", str(root), "--unapprove", "2026-12-08"]) == 0
+    assert not (root / "daily-social" / "2026-12-08" / "APPROVED.json").exists()
+
+
+def test_approve_while_locked_fails(env):
+    root, _, make = env
+    write_pack(root / "daily-social" / "2026-12-08", "2026-12-08")
+    b, _ = make(alive=lambda pid: True)
+    (root / "grok-jobs" / "daily_pack_build.lock").write_text(json.dumps({"pid": 4242, "startedAt": dpb._iso(b.now())}))
+    assert b.approve("2026-12-08", "Research") == 1
+    assert not (root / "daily-social" / "2026-12-08" / "APPROVED.json").exists()
+    assert log(root)[-1]["result"] == "approve_locked"
+
+
+def test_recover_from_prev_when_live_missing(env):
+    root, _, make = env
+    write_pack(root / "daily-social" / "2026-12-08-prev-20261203-010000", "2026-12-08", tag="prev")
+    b, runner = make()
+    assert b.run(dates=["2026-12-08"]) == 0
+    live = root / "daily-social" / "2026-12-08"
+    assert (live / "media" / "EN-still-src.png").read_bytes().startswith(b"png-prev")
+    assert not (root / "daily-social" / "2026-12-08-prev-20261203-010000").exists()
+    assert runner.calls == []  # restored passing pack is skipped
+    assert log(root)[-1]["recoveries"] == [
+        {"date": "2026-12-08", "result": "restored_from_prev", "from": "2026-12-08-prev-20261203-010000"}
+    ]
+
+
+def test_recover_from_passing_staging(env):
+    root, _, make = env
+    stage = root / "daily-social" / "2026-12-08.staging-20261203-010000"
+    write_pack(stage / "daily-social" / "2026-12-08", "2026-12-08", tag="staged")
+    b, runner = make()
+    assert b.run(dates=["2026-12-08"]) == 0
+    assert (root / "daily-social" / "2026-12-08" / "media" / "EN-still-src.png").read_bytes().startswith(b"png-staged")
+    assert not stage.exists()
+    assert runner.calls == []
+    assert log(root)[-1]["recoveries"][0]["result"] == "restored_from_staging"
+
+
+def test_recover_does_not_use_failing_staging(env):
+    root, _, make = env
+    stage = root / "daily-social" / "2026-12-08.staging-20261203-010000"
+    write_pack(stage / "daily-social" / "2026-12-08", "2026-12-08", held=1, tag="bad")
+    b, runner = make()
+    assert b.run(dates=["2026-12-08"]) == 0
+    assert len(runner.calls) == 1
+    assert stage.exists()  # left for diagnosis; too new to clean up
+    assert log(root)[-1]["recoveries"] == []
+    assert (root / "daily-social" / "2026-12-08" / "media" / "EN-still-src.png").read_bytes().startswith(b"png-v1")
+
+
+def test_recover_prefers_passing_staging_over_prev(env):
+    root, _, make = env
+    write_pack(root / "daily-social" / "2026-12-08-prev-20261203-010000", "2026-12-08", tag="old")
+    stage = root / "daily-social" / "2026-12-08.staging-20261203-020000"
+    write_pack(stage / "daily-social" / "2026-12-08", "2026-12-08", tag="new")
+    b, runner = make()
+    assert b.run(dates=["2026-12-08"]) == 0
+    assert (root / "daily-social" / "2026-12-08" / "media" / "EN-still-src.png").read_bytes().startswith(b"png-new")
+    assert (root / "daily-social" / "2026-12-08-prev-20261203-010000").is_dir()
+    assert not stage.exists()
+    assert runner.calls == []
+    assert log(root)[-1]["recoveries"][0]["result"] == "restored_from_staging"
+
+
+def test_recover_does_not_overwrite_live(env):
+    root, _, make = env
+    write_pack(root / "daily-social" / "2026-12-08", "2026-12-08", tag="live")
+    write_pack(root / "daily-social" / "2026-12-08-prev-20261203-010000", "2026-12-08", tag="prev")
+    b, runner = make()
+    assert b.run(dates=["2026-12-08"]) == 0
+    assert (root / "daily-social" / "2026-12-08" / "media" / "EN-still-src.png").read_bytes().startswith(b"png-live")
+    assert (root / "daily-social" / "2026-12-08-prev-20261203-010000").is_dir()
+    assert runner.calls == []
+    assert log(root)[-1]["recoveries"] == []
+
+
+def test_cleanup_keeps_newest_two_prevs(env):
+    root, _, make = env
+    social = root / "daily-social"
+    write_pack(social / "2026-12-08", "2026-12-08")
+    for i, tag in enumerate(["a", "b", "c", "d"], 1):
+        write_pack(social / f"2026-12-08-prev-2026120{i}-010000", "2026-12-08", tag=tag)
+    b, _ = make()
+    assert b.run(dates=["2026-12-09"]) == 0
+    prevs = sorted(p.name for p in social.iterdir() if "-prev-" in p.name)
+    assert prevs == ["2026-12-08-prev-20261203-010000", "2026-12-08-prev-20261204-010000"]
+    assert (social / "2026-12-08").is_dir()
+    deleted = {c["path"] for c in log(root)[-1]["cleanup"] if c["action"] == "deleted_prev"}
+    assert deleted == {"2026-12-08-prev-20261201-010000", "2026-12-08-prev-20261202-010000"}
+
+
+def test_cleanup_deletes_old_staging_only_and_spares_foreign_folders(env):
+    import os
+    root, clock, make = env
+    social = root / "daily-social"
+    old = social / "2026-12-08.staging-20261129-010000"
+    recent = social / "2026-12-08.staging-20261202-010000"
+    write_pack(old / "daily-social" / "2026-12-08", "2026-12-08", held=1, tag="old")
+    write_pack(recent / "daily-social" / "2026-12-08", "2026-12-08", held=1, tag="new")
+    old_ts = (clock.t - dt.timedelta(days=4)).timestamp()
+    recent_ts = (clock.t - dt.timedelta(days=1)).timestamp()
+    os.utime(old, (old_ts, old_ts))
+    os.utime(recent, (recent_ts, recent_ts))
+    (social / "2026-12-07-run160730").mkdir()
+    (social / "copy-bank").mkdir()
+    write_pack(social / "2026-12-07", "2026-12-07")
+    b, _ = make()
+    assert b.run(dates=["2026-12-09"]) == 0
+    assert not old.exists() and recent.exists()
+    assert (social / "2026-12-07-run160730").is_dir()
+    assert (social / "copy-bank").is_dir()
+    assert (social / "2026-12-07").is_dir()
+    assert log(root)[-1]["cleanup"] == [{"action": "deleted_staging", "path": old.name}]
+
+
+def test_cleanup_never_deletes_live_or_approved_prev(env):
+    root, _, make = env
+    social = root / "daily-social"
+    write_pack(social / "2026-12-08", "2026-12-08", tag="live")
+    approve_pack(social / "2026-12-08")
+    # oldest prev is approved; plus three unapproved prevs
+    approved_prev = social / "2026-12-08-prev-20261201-010000"
+    write_pack(approved_prev, "2026-12-08", tag="approved-old")
+    approve_pack(approved_prev, by="Ada")
+    for i, tag in enumerate(["x", "y", "z"], 2):
+        write_pack(social / f"2026-12-08-prev-2026120{i}-010000", "2026-12-08", tag=tag)
+    b, _ = make()
+    assert b.run(dates=["2026-12-09"]) == 0
+    assert (social / "2026-12-08" / "APPROVED.json").is_file()
+    assert approved_prev.is_dir() and (approved_prev / "APPROVED.json").is_file()
+    prevs = sorted(p.name for p in social.iterdir() if "-prev-" in p.name)
+    assert prevs == [
+        "2026-12-08-prev-20261201-010000",  # approved, kept even though oldest
+        "2026-12-08-prev-20261203-010000",
+        "2026-12-08-prev-20261204-010000",
+    ]
+
+
+def test_task_wrapper_is_crlf_and_imports_committed_main(tmp_path):
+    wrapper = tmp_path / "grok-jobs" / "daily_pack_build.py"
+    dpb.write_task_wrapper(wrapper)
+    data = wrapper.read_bytes()
+    assert b"\r\n" in data and b"\n" not in data.replace(b"\r\n", b"")
+    assert not data.startswith(b"\xef\xbb\xbf")
+    assert b"from tools.daily_pack_build import main" in data
+    # Run it against an isolated root: put the committed module on sys.path via the wrapper's parent.
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    import shutil
+    shutil.copy(dpb.__file__, tools / "daily_pack_build.py")
+    tools.joinpath("__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "daily-social").mkdir()
+    (tmp_path / "grok-jobs").mkdir(exist_ok=True)
+    import subprocess, sys
+    done = subprocess.run([sys.executable, str(wrapper), "--root", str(tmp_path), "--status"],
+                          capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    st = json.loads((tmp_path / "grok-jobs" / "daily_pack_build_status.json").read_text())
+    assert st["windowDays"] == 5 and "2026-12-11" in st.get("windowDates", st.get("windowDates", []))
