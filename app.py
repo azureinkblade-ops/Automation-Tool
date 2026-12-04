@@ -22446,6 +22446,25 @@ def append_chapter_release_assignment(abbr: str, chapter: int, title: str, dates
     return assignment
 
 
+DAILY_CHAPTER_GENERATION_SWITCH = "ALLOW_DAILY_CHAPTER_GENERATION"
+
+
+def daily_chapter_generation_refusal(dry_run: bool) -> dict[str, Any] | None:
+    """Writer writes the daily chapters now, so /api/daily-chapter-workflow must not generate (dryRun:false) unless the operator has
+    explicitly set ALLOW_DAILY_CHAPTER_GENERATION=1 in the server's environment. Returns the 409 body when refused, else None."""
+    if dry_run or str(os.environ.get(DAILY_CHAPTER_GENERATION_SWITCH, "")).strip().lower() in {"1", "true", "yes"}:
+        return None
+    return {
+        "ok": False,
+        "error": (
+            f"Daily chapter generation is disabled: dryRun:false is refused unless the server is started with {DAILY_CHAPTER_GENERATION_SWITCH}=1. "
+            "Writer writes the daily chapters and grok-jobs\\daily_chapter_intake.py imports them. dryRun:true is still allowed."
+        ),
+        "workflowStatus": "GENERATION_DISABLED",
+        "requiredEnv": DAILY_CHAPTER_GENERATION_SWITCH,
+    }
+
+
 def daily_chapter_workflow(
     abbr: str,
     dry_run: bool = True,
@@ -47165,10 +47184,15 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/daily-chapter-workflow":
             try:
                 query = urllib.parse.parse_qs(parsed.query)
+                _dry = str(query.get("dryRun", ["1"])[0]).strip().lower() not in {"0", "false", "no"}
+                _refusal = daily_chapter_generation_refusal(_dry)
+                if _refusal:
+                    self.send_json(_refusal, 409)
+                    return
                 self.send_json(
                     daily_chapter_workflow(
                         query.get("abbr", [""])[0],
-                        dry_run=str(query.get("dryRun", ["1"])[0]).strip().lower() not in {"0", "false", "no"},
+                        dry_run=_dry,
                     )
                 )
             except Exception as exc:
@@ -47772,6 +47796,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.path == "/api/daily-chapter-workflow":
                 try:
+                    _refusal = daily_chapter_generation_refusal(bool(body.get("dryRun", True)))
+                    if _refusal:
+                        self.send_json(_refusal, 409)
+                        return
                     self.send_json(
                         daily_chapter_workflow(
                             str(body.get("abbr") or body.get("novel") or ""),
