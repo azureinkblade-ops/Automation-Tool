@@ -105,6 +105,9 @@ MAIN_POSTS_DEFAULT_NEGATIVE: Tuple[str, ...] = (
 )
 
 _ASSET_ROOT = Path(r"C:\Users\David\Documents\Automation tool")
+# ComfyUI's shared model folder. The kohya-format LoRAs (the ones ComfyUI's LoraLoader actually applies; the old
+# diffusers-format pytorch_lora_weights.safetensors files log "lora key not loaded" for every key) live here only.
+_COMFY_LORA_ROOT = Path(r"C:\Users\David\AppData\Local\Comfy-Desktop\ComfyUI-Shared\models\loras")
 
 
 # --------------------------------------------------------------------------- #
@@ -136,18 +139,18 @@ _APPROVED_REGISTRY: Tuple[ApprovedAsset, ...] = (
     ApprovedAsset(
         asset_id="lora_main_posts",
         asset_class="LoRA",
-        canonical_path=str(_ASSET_ROOT / "loras" / "main-posts" / "pytorch_lora_weights.safetensors"),
-        comfyui_reference="main-posts/pytorch_lora_weights.safetensors",
-        sha256="5093D90510BF1E40B12B49776F54EB5D1C6019B41203066444C35554619EF69B",
+        canonical_path=str(_COMFY_LORA_ROOT / "main-posts" / "main-posts.kohya.safetensors"),
+        comfyui_reference="main-posts/main-posts.kohya.safetensors",
+        sha256="D5D22D74E4D1669198C148BA36AA69D98BD231E36D6414578DF9310969FE85FF",
         pipeline_role=("main_posts",),
         provisioned=True,
     ),
     ApprovedAsset(
         asset_id="lora_realistic_posts",
         asset_class="LoRA",
-        canonical_path=str(_ASSET_ROOT / "loras" / "realistic_posts" / "pytorch_lora_weights.safetensors"),
-        comfyui_reference="realistic_posts/pytorch_lora_weights.safetensors",
-        sha256="FF795D7028D3473083901EBCE2CC7B284D12FF6C904E7834428A0213CD92C564",
+        canonical_path=str(_COMFY_LORA_ROOT / "realistic_posts" / "realistic_posts.kohya.safetensors"),
+        comfyui_reference="realistic_posts/realistic_posts.kohya.safetensors",
+        sha256="9EE8DE743D68375F2DC4B27DD3ECCDB29CB1D5EAE178D5DC11F68E71B362B388",
         pipeline_role=("realistic",),
         provisioned=True,
     ),
