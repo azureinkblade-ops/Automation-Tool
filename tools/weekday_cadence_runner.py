@@ -474,7 +474,8 @@ def run_cadence(
         extra={
             "stage": stage,
             "dryRun": bool(dry_run),
-            "chapterPicks": {abbr: pick.to_dict() for abbr, pick in picks.items()},
+            "chapterPicks": chapter_picks_from_items(planned),
+            "newestLiveChapters": {abbr: pick.to_dict() for abbr, pick in picks.items()},
             "identityBatch": approval_inbox_entries(
                 planned, approval_deadline=format_timestamp(deadline)
             ),
@@ -491,6 +492,31 @@ def run_cadence(
 
 
 _GENERIC_MEDIA_HOLDS = (HOLD_MEDIA_REQUIRED, HOLD_NO_STILL)
+
+
+def chapter_picks_from_items(items) -> dict[str, dict[str, Any]]:
+    """Top-level ``chapterPicks``: per novel, the chapters the items ACTUALLY use (bank-day / supplement / recent-live / fallback picks),
+    with each platform's rule. ``source_chapter`` is set only when every item of the novel uses the same chapter, else None (see ``chapters``).
+    The newest-live-chapter view (what the old ``chapterPicks`` held) is kept under ``newestLiveChapters``."""
+    picks: dict[str, dict[str, Any]] = {}
+    for item in items:
+        chapter = getattr(item, "source_chapter", None)
+        if chapter is None:
+            continue
+        entry = picks.setdefault(item.novel, {"chapters": [], "source_chapter": None, "platforms": {}})
+        if int(chapter) not in entry["chapters"]:
+            entry["chapters"].append(int(chapter))
+        entry["platforms"][item.platform] = {
+            "source_chapter": int(chapter),
+            "source_platform": getattr(item, "source_platform", ""),
+            "pick_rule": getattr(item, "pick_rule", ""),
+            "bank_day": getattr(item, "bank_day", None),
+            "copy_source": getattr(item, "copy_source", ""),
+        }
+    for entry in picks.values():
+        entry["chapters"].sort()
+        entry["source_chapter"] = entry["chapters"][0] if len(entry["chapters"]) == 1 else None
+    return picks
 
 
 def _explain_media_holds(planned, prepared, *, dry_run: bool) -> dict[str, Any]:
@@ -671,7 +697,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"awaiting_approval={summary.get('awaiting_approval')} "
         f"awaiting_david_post={summary.get('awaiting_david_post')}"
     )
-    picks = payload.get("chapterPicks") or {}
+    for abbr, pick in (payload.get("chapterPicks") or {}).items():
+        print(f"pick {abbr} chapters={','.join(str(c) for c in pick.get('chapters') or [])}")
+    picks = payload.get("newestLiveChapters") or {}
     for abbr, pick in picks.items():
         print(
             f"newest {abbr} chapter={pick.get('source_chapter')} "
