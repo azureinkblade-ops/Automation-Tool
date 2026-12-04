@@ -390,11 +390,21 @@ def _comfy_unreachable(reason: Any) -> bool:
 
 
 def cadence_clip_structured_intent(still: Path) -> tuple[str, str, str]:
-    """(intent, character_id, asset_role) from the still sidecar. Never from prompt text."""
-    from tools.wan_clip_profile import static_subject_kind, structured_fields_from_mapping
+    """(intent, character_id, asset_role) from the still sidecar. Never from prompt text.
+
+    Missing or corrupt structured intent fails closed with INTENT_MISSING, not INTENT_NO.
+    """
+    from tools.wan_clip_profile import (
+        HOLD_INTENT_MISSING,
+        PROFILE_INTENT_MISSING,
+        classify_wan_profile,
+        static_subject_kind,
+        structured_fields_from_mapping,
+    )
     from tools.weekday_cadence_media import depiction_from_still
     data: dict = {}
     image = Path(still)
+    corrupt = False
     for cand in (
         image.with_name(image.name + ".identity_preservation.json"),
         image.with_name(image.name + ".provider.json"),
@@ -404,11 +414,17 @@ def cadence_clip_structured_intent(still: Path) -> tuple[str, str, str]:
             try:
                 rec = json.loads(cand.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
+                corrupt = True
+                rec = None
+            if rec is not None and not isinstance(rec, dict):
+                corrupt = True
                 rec = None
             if isinstance(rec, dict):
                 data.update(rec)
                 nested = rec.get("v2Provenance") if isinstance(rec.get("v2Provenance"), dict) else {}
                 data.update({k: v for k, v in nested.items() if k not in data})
+    if corrupt:
+        return HOLD_INTENT_MISSING, "n/a", ""
     fields = structured_fields_from_mapping(data)
     character_id = fields["character_id"] or "n/a"
     asset_role = fields["asset_role"]
@@ -418,6 +434,14 @@ def cadence_clip_structured_intent(still: Path) -> tuple[str, str, str]:
         asset_role=asset_role,
         depicted_characters=fields["depicted_characters"],
     )
+    profile = classify_wan_profile(
+        intent=fields["intent"] or depiction_from_still(image),
+        character_id=character_id,
+        asset_role=asset_role,
+        depicted_characters=fields["depicted_characters"],
+    )
+    if profile == PROFILE_INTENT_MISSING:
+        return HOLD_INTENT_MISSING, character_id, asset_role
     if kind == "release":
         intent = "RELEASE"
     elif kind == "character":
@@ -490,8 +514,14 @@ class CadenceClipAdapter:
 
             return _clip_replace(cached, reused_existing=True)   # same still + same clip parameters already rendered in this run
 
+        intent, character_id, asset_role = cadence_clip_structured_intent(still)
+        if intent == "INTENT_MISSING":
+            clip_result = ClipResult(outcome="MEDIA_HOLD", hold_reason="INTENT_MISSING", path=None)
+            if key:
+                self._cache[key] = clip_result
+            return clip_result
+
         def _run(suffix: str = ""):
-            intent, character_id, asset_role = cadence_clip_structured_intent(still)
             return produce(
                 still,
                 workflow_id=f"cadence-{novel}-{chapter}{suffix}",

@@ -940,6 +940,15 @@ def _produce_chapter_clip_inner(
     if seed is None:
         seed = int(sha[:8], 16)
 
+    from tools.wan_clip_profile import HOLD_INTENT_MISSING, PROFILE_INTENT_MISSING, classify_wan_profile
+    if classify_wan_profile(
+        intent=source_character_intent,
+        character_id=source_character_id_or_na,
+        asset_role=asset_role,
+    ) == PROFILE_INTENT_MISSING:
+        # Fail closed before ComfyUI / SVD: hold_reason is exactly INTENT_MISSING (not _hold's prefix).
+        return ChapterClipResult(outcome=MEDIA_HOLD, hold_reason=HOLD_INTENT_MISSING, **base)
+
     comfy = ComfyReady(True, reason="skipped")
     if _cancelled():
         return _hold(CLIP_STEP_CANCELLED, **base)
@@ -990,6 +999,10 @@ def _produce_chapter_clip_inner(
                 seed=int(seed),
             )
         except Exception as exc:  # noqa: BLE001 - one backend failing must not skip the fallback
+            from tools.wan_clip_profile import HOLD_INTENT_MISSING, IntentMissingError
+            if isinstance(exc, IntentMissingError):
+                hold = ChapterClipResult(outcome=MEDIA_HOLD, hold_reason=HOLD_INTENT_MISSING, **base)
+                return hold, {"backend": backend, "outcome": MEDIA_HOLD, "reason": HOLD_INTENT_MISSING}
             return None, {"backend": backend, "outcome": "ERROR", "reason": f"{type(exc).__name__}:{str(exc)[:200]}"}
         rd = res.to_dict()
         attempt: Dict[str, Any] = {"backend": backend, "outcome": rd.get("outcome"), "reason": rd.get("failure_reason")}

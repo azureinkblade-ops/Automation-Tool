@@ -804,7 +804,12 @@ WAN22_DEFAULT_NEGATIVE = (
 
 def resolve_wan22_motion_prompts(motion_plan: Optional[Mapping[str, Any]], source_image: SourceImageRef) -> tuple[str, str, str]:
     """Pick Wan positive/negative from structured intent, never from prompt wording."""
-    from tools.wan_clip_profile import resolve_wan_prompts, structured_fields_from_mapping
+    from tools.wan_clip_profile import (
+        IntentMissingError,
+        PROFILE_INTENT_MISSING,
+        resolve_wan_prompts,
+        structured_fields_from_mapping,
+    )
     mp = motion_plan or {}
     fields = structured_fields_from_mapping(mp)
     pos, neg, profile = resolve_wan_prompts(
@@ -816,6 +821,8 @@ def resolve_wan22_motion_prompts(motion_plan: Optional[Mapping[str, Any]], sourc
         asset_role=fields["asset_role"] or getattr(source_image, "asset_role", "") or "",
         depicted_characters=fields["depicted_characters"],
     )
+    if profile == PROFILE_INTENT_MISSING:
+        raise IntentMissingError()
     return pos, neg, profile
 WAN22_WORKFLOW_TEMPLATE_RELPATH = "tools/workflow_templates/i2v/wan_22_ti2v_5b.json"
 # Node "8" decode (VAEDecodeTiled); values from Research's clean 3/3 tiled-decode trials 2026-11-21.

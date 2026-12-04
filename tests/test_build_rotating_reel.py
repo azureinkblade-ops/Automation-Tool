@@ -377,3 +377,10 @@ def test_approved_pack_with_unreviewed_tiktok_clip_is_incomplete(tmp_path):
         reel.collect_reel_inputs(pack, NOVELS, probe=lambda p: 3.1)
     assert list(info.value.problems) == ["HP"]
     assert any(r.startswith("VALIDATION:IDENTITY_") and "HP-tiktok" in r for r in info.value.problems["HP"])
+
+def test_reel_length_floor_is_sixty_seconds():
+    assert reel.MIN_SECONDS == 60.0
+    assert reel.MAX_SECONDS == 90.0
+    from tools.media_validity import MIN_SOCIAL_VIDEO_SECONDS
+    assert reel.CLIP_MIN_SECONDS == MIN_SOCIAL_VIDEO_SECONDS
+    assert reel.MIN_SECONDS != reel.CLIP_MIN_SECONDS
