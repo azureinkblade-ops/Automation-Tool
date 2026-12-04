@@ -26,7 +26,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 ROOT = Path(os.environ.get("RELEASE_KICK_ROOT") or r"C:\Users\David\Documents\Automation tool")
 BASE_URL = "http://127.0.0.1:8765"
@@ -87,6 +87,58 @@ def append_log(entry: dict[str, Any], log_path: Path = LOG_PATH) -> None:
     os.replace(tmp, log_path)
 
 
+def preflight_fields(started: dict[str, Any] | None) -> tuple[dict[str, Any], list[str], dict[str, Any]]:
+    """Pull every preflight issue out of a /api/release-automation-start response."""
+    started = started or {}
+    preflight = started.get("preflight") if isinstance(started.get("preflight"), dict) else {}
+    checks = preflight.get("checks") if isinstance(preflight.get("checks"), dict) else {}
+    issues: list[str] = []
+    seen: set[str] = set()
+
+    def add(item: Any) -> None:
+        text = str(item or "").strip()
+        if text and text not in seen:
+            seen.add(text)
+            issues.append(text)
+
+    for item in preflight.get("issues") or []:
+        add(item)
+    browser = str(preflight.get("browser") or "").strip()
+    if browser and preflight.get("ready") is False:
+        add(browser)
+    message = str(started.get("message") or "").strip()
+    if message and (preflight.get("ready") is False or started.get("ok") is False):
+        add(message)
+    for name, ok in checks.items():
+        if not ok:
+            add(f"check failed: {name}")
+    return preflight, issues, checks
+
+
+def kick_exit_code(result: Mapping[str, Any]) -> int:
+    """Non-zero when the scheduled start was refused, so Task Scheduler records a failure."""
+    if result.get("reason") in {"server_unreachable", "start_failed", "preflight_failed"}:
+        return 2
+    if result.get("action") == "not_started" and result.get("preflightReady") is False:
+        return 2
+    return 0
+
+
+def format_preflight_failure(result: Mapping[str, Any]) -> str:
+    issues = [str(i) for i in (result.get("preflightIssues") or []) if str(i).strip()]
+    lines = [
+        "PREFLIGHT_FAILED: start refused; Task Scheduler should record a failure.",
+        "preflightReady: false",
+    ]
+    if issues:
+        lines.append("issues:")
+        lines.extend("  - " + item for item in issues)
+    else:
+        fallback = str(result.get("preflightBrowser") or result.get("message") or "preflight failed").strip()
+        lines.append(fallback)
+    return "\n".join(lines)
+
+
 def kick(
     *,
     dry_run: bool = False,
@@ -139,15 +191,26 @@ def kick(
             entry["workerRunning"] = bool(after_runtime.get("running"))
         except (urllib.error.URLError, TimeoutError, OSError, ValueError):
             pass
-    return finish(
-        "started" if started.get("started") else "not_started",
-        "posted_start",
-        pending=pending,
-        alreadyRunning=bool(started.get("alreadyRunning")),
-        nothingClaimable=bool(started.get("nothingClaimable")),
-        preflightReady=(started.get("preflight") or {}).get("ready") if isinstance(started.get("preflight"), dict) else None,
-        attempted=attempted,
-    )
+    preflight, issues, checks = preflight_fields(started)
+    ready = preflight.get("ready") if preflight else None
+    extra = {
+        "pending": pending,
+        "alreadyRunning": bool(started.get("alreadyRunning")),
+        "nothingClaimable": bool(started.get("nothingClaimable")),
+        "preflightReady": ready,
+        "preflightIssues": issues,
+        "preflightChecks": checks,
+        "attempted": attempted,
+    }
+    if started.get("message"):
+        extra["message"] = str(started.get("message"))
+    if preflight.get("browser"):
+        extra["preflightBrowser"] = preflight.get("browser")
+    if started.get("started"):
+        return finish("started", "posted_start", **extra)
+    if ready is False or (preflight and ready is not True and not started.get("alreadyRunning") and not started.get("nothingClaimable") and started.get("ok") is False):
+        return finish("not_started", "preflight_failed", **extra)
+    return finish("not_started", "posted_start", **extra)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -156,7 +219,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     result = kick(dry_run=args.dry_run)
     print(json.dumps(result, indent=1))
-    return 2 if (result["reason"] in {"server_unreachable", "start_failed"}) else 0
+    code = kick_exit_code(result)
+    if code and (result.get("reason") == "preflight_failed" or result.get("preflightReady") is False):
+        print(format_preflight_failure(result), file=sys.stderr)
+    return code
 
 
 if __name__ == "__main__":
