@@ -362,14 +362,24 @@ def write_manifest_md(path: Path, payload: Mapping[str, Any]) -> None:
 
 def write_manifest_csv(path: Path, payload: Mapping[str, Any]) -> None:
     items = items_from_manifest(payload)
+    rows: list[dict[str, Any]] = []
+    for item in items:
+        row = item.to_dict()
+        row["media"] = ";".join(item.media)
+        row["source_chapter"] = "" if item.source_chapter is None else item.source_chapter
+        row["live_tiers"] = ";".join(item.live_tiers)
+        rows.append(row)
+    # ITEM_FIELDS first (stable header), then any other key an item carries (e.g. identity_review_note), in first-seen order.
+    # A key missing from ITEM_FIELDS used to raise ValueError at the very end of a run and leave only the header.
+    fieldnames = list(ITEM_FIELDS)
+    for row in rows:
+        for key in row:
+            if key not in fieldnames:
+                fieldnames.append(key)
     with Path(path).open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(ITEM_FIELDS))
+        writer = csv.DictWriter(handle, fieldnames=fieldnames, restval="", extrasaction="ignore")
         writer.writeheader()
-        for item in items:
-            row = item.to_dict()
-            row["media"] = ";".join(item.media)
-            row["source_chapter"] = "" if item.source_chapter is None else item.source_chapter
-            row["live_tiers"] = ";".join(item.live_tiers)
+        for row in rows:
             writer.writerow(row)
 
 

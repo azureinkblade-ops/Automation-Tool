@@ -139,3 +139,34 @@ def test_copy_media_uses_relative_names(tmp_path: Path):
     assert copied == "media/EN-still.png"
     assert (day / "media" / "EN-still.png").is_file()
     assert not Path(copied).is_absolute()
+
+
+def test_manifest_csv_tolerates_item_keys_outside_item_fields(tmp_path):
+    """Live crash 2026-12-03: identity_review_note is not in ITEM_FIELDS; DictWriter raised ValueError and manifest.csv kept only its header."""
+    import csv
+    from tools.weekday_cadence_manifest import ITEM_FIELDS, write_manifest_csv
+
+    noted = _item(id="EN-tiktok", platform="tiktok", identity_review_note="IDENTITY_REVIEW_NOTE:X").to_dict()
+    plain = _item().to_dict()
+    assert "identity_review_note" in noted and "identity_review_note" not in plain
+    payload = {"items": [noted, plain]}
+    out = tmp_path / "manifest.csv"
+    write_manifest_csv(out, payload)
+    with out.open(encoding="utf-8", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+        handle.seek(0)
+        header = next(csv.reader(handle))
+    assert header[: len(ITEM_FIELDS)] == list(ITEM_FIELDS)          # stable leading columns
+    assert "identity_review_note" in header
+    assert [r["id"] for r in rows] == ["EN-tiktok", "EN-facebook"]  # every item written, not just the header
+    assert rows[0]["identity_review_note"] == "IDENTITY_REVIEW_NOTE:X" and rows[1]["identity_review_note"] == ""
+
+
+def test_manifest_csv_header_unchanged_without_extra_keys(tmp_path):
+    import csv
+    from tools.weekday_cadence_manifest import ITEM_FIELDS, write_manifest_csv
+
+    out = tmp_path / "m.csv"
+    write_manifest_csv(out, {"items": [_item().to_dict()]})
+    with out.open(encoding="utf-8", newline="") as handle:
+        assert next(csv.reader(handle)) == list(ITEM_FIELDS)
