@@ -129,3 +129,44 @@ def test_attach_media_keeps_the_tiktok_still_for_a_missing_clip(tmp_path):
     assert len(item.media) == 1 and "tiktok-still" in item.media[0]
     assert (day / item.media[0]).is_file()
     assert item.status == "held" and item.hold_reason.startswith("CLIP_MISSING")
+
+
+def test_adapter_renders_each_unique_input_once_per_run(tmp_path):
+    """prepare_media renders the clips, then apply_stage asks for them again: same still + same parameters must reuse the clip."""
+    still = tmp_path / "a.png"; still.write_bytes(b"AAA"); same = tmp_path / "a-copy.png"; same.write_bytes(b"AAA")
+    other = tmp_path / "b.png"; other.write_bytes(b"BBB")
+    clip = tmp_path / "c.mp4"; clip.write_bytes(b"v")
+    adapter, calls = _adapter(tmp_path, [_res("SOCIAL_READY", None, clip)] * 4, [])
+    first = adapter(still, novel="EN", chapter=140)
+    again = adapter(still)                                        # apply_stage call: no novel/chapter
+    copy = adapter(same, novel="HP", chapter=148)                 # identical bytes under another name/novel
+    assert first is again is copy and len(calls) == 1 and adapter.renders == 1
+    adapter(other, novel="HA", chapter=99)
+    assert len(calls) == 2                                        # a different still renders
+
+
+def test_adapter_params_are_part_of_the_cache_key(tmp_path):
+    from dataclasses import replace
+    from tools.weekday_cadence_stills import CadenceClipAdapter
+    from tools.chapter_video_wiring import ChapterVideoConfig
+
+    still = tmp_path / "a.png"; still.write_bytes(b"AAA"); clip = tmp_path / "c.mp4"; clip.write_bytes(b"v")
+    calls = []
+    adapter = CadenceClipAdapter(store_root=tmp_path, produce=lambda s, **kw: calls.append(kw) or _res("SOCIAL_READY", None, clip),
+                                 wait_ready=lambda: True, cfg=ChapterVideoConfig.from_env({}))
+    adapter(still, novel="EN", chapter=1)
+    adapter.cfg = replace(adapter.cfg, frames=adapter.cfg.frames + 8)       # different clip params -> new render
+    adapter(still, novel="EN", chapter=1)
+    assert len(calls) == 2
+
+
+def test_adapter_failure_is_reused_and_a_deleted_clip_is_rendered_again(tmp_path):
+    still = tmp_path / "a.png"; still.write_bytes(b"AAA")
+    adapter, calls = _adapter(tmp_path, [_res("MEDIA_HOLD", "wan_22:OOM")] * 3, [])
+    adapter(still); adapter(still)
+    assert len(calls) == 1                                        # a failed input is not re-rendered within the run either
+    clip = tmp_path / "c.mp4"; clip.write_bytes(b"v"); other = tmp_path / "b.png"; other.write_bytes(b"B")
+    adapter2, calls2 = _adapter(tmp_path, [_res("SOCIAL_READY", None, clip), _res("SOCIAL_READY", None, clip)], [])
+    adapter2(other); clip.unlink(); clip.write_bytes(b"v")
+    adapter2(other); assert len(calls2) == 1                      # file still there: reuse
+    clip.unlink(); adapter2(other); assert len(calls2) == 2       # file gone: render again

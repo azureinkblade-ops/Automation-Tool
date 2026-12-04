@@ -9,7 +9,7 @@ A blocked governed generation never falls back to an old, stock, or banked image
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
@@ -395,6 +395,18 @@ class CadenceClipAdapter:
     produce: Callable[..., Any] | None = None
     wait_ready: Callable[[], bool] | None = None
     cfg: Any = None
+    # One run, one clip per input: prepare_media renders each TikTok still, then apply_stage asks for the same clips again
+    # (7 raw Wan clips for 4 unique inputs on 2026-12-03).  Key = sha256(still bytes) + the clip parameters.
+    _cache: dict = field(default_factory=dict, repr=False, compare=False)
+    renders: int = 0
+
+    def _cache_key(self, still: Path, cfg: Any) -> str:
+        import hashlib
+
+        digest = hashlib.sha256(Path(still).read_bytes()).hexdigest()
+        params = "|".join(str(x) for x in (cfg.backend, tuple(cfg.backend_order), cfg.frames, cfg.fps, cfg.min_seconds, cfg.loop_fallback,
+                                           "INTENT_NO"))
+        return f"{digest}:{params}"
 
     def _config(self):
         from dataclasses import replace as _replace
@@ -423,6 +435,13 @@ class CadenceClipAdapter:
         if produce is None:
             from tools.chapter_video_wiring import produce_chapter_clip as produce
         cfg = self._config()
+        try:
+            key = self._cache_key(still, cfg)
+        except OSError:
+            key = ""
+        cached = self._cache.get(key) if key else None
+        if cached is not None and (cached.path is None or Path(cached.path).is_file()):
+            return cached                      # same still + same clip parameters already rendered in this run
 
         def _run(suffix: str = ""):
             return produce(
@@ -434,6 +453,7 @@ class CadenceClipAdapter:
                 cfg=cfg,
             )
 
+        self.renders += 1
         result = _run()
         if str(getattr(result, "outcome", "") or "") != "SOCIAL_READY" and _comfy_unreachable(getattr(result, "hold_reason", "")):
             if self._wait():
@@ -443,7 +463,7 @@ class CadenceClipAdapter:
         hold_reason = getattr(result, "hold_reason", None)
         if outcome != "SOCIAL_READY" and not path:
             hold_reason = f"{HOLD_CLIP_MISSING}:WAN_FAILED:{str(hold_reason or 'no clip produced')[:300]}"
-        return ClipResult(
+        clip_result = ClipResult(
             outcome=outcome,
             backend=getattr(result, "backend_used", None),
             social_hold=bool(getattr(result, "social_hold", False)),
@@ -456,3 +476,6 @@ class CadenceClipAdapter:
             fallback_used=bool(getattr(result, "fallback_used", False)),
             probe_ok=True if str(getattr(result, "outcome", "")) == "SOCIAL_READY" else None,
         )
+        if key:
+            self._cache[key] = clip_result
+        return clip_result
