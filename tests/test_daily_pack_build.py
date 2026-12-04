@@ -870,7 +870,7 @@ def test_identity_missing_and_malformed_need_review(env):
     assert "2026-12-07" in [c[0] for c in runner.calls]
 
 
-def test_clip_only_reject_note_is_not_flagged(env):
+def test_clip_reject_note_needs_sha_bound_review(env):
     root, _, make = env
     pack = root / "daily-social" / "2026-12-08"
     write_pack(pack, "2026-12-08")
@@ -883,7 +883,18 @@ def test_clip_only_reject_note_is_not_flagged(env):
     manifest["summary"]["ready"] = 3
     (pack / "manifest.json").write_text(json.dumps(manifest))
     check = dpb.validate_pack(pack, lambda p: 5.0)
-    assert check["ok"] and not check["reasons"]
+    assert not check["ok"] and check["identityOnly"]
+    assert any("IDENTITY_REJECT_REVIEW:EN-tiktok:media/clip.mp4" in r for r in check["reasons"])
+    b, _ = make()
+    assert b.review_item("2026-12-08", "EN-tiktok", "Social", verdict="pass") == 0
+    rec = json.loads((pack / "REVIEWS.json").read_text())["items"]["EN-tiktok"]
+    assert rec["sha256"] == hashlib.sha256((pack / "media" / "clip.mp4").read_bytes()).hexdigest()
+    assert rec["media"] == "media/clip.mp4"
+    assert dpb.validate_pack(pack, lambda p: 5.0)["ok"]
+    # a later replace of the clip invalidates the review
+    (pack / "media" / "clip.mp4").write_bytes(b"mp4-9.0")
+    check = dpb.validate_pack(pack, lambda p: 9.0)
+    assert not check["ok"] and check["identityOnly"]
 
 
 def test_review_clears_identity_only_while_sha_matches(env, monkeypatch):
@@ -1041,3 +1052,79 @@ def test_rewrite_sidecar_paths_repairs_existing_pack_in_place(env):
     assert rec["IMAGE_PATH"].endswith("EN-still-src.png")
     assert "staging-" not in rec["IMAGE_PATH"]
     assert rec["output_sha256"] == sha and rec["lora_sha256"] == KOHYA
+
+
+def test_approve_force_without_reviews_refuses(env):
+    root, _, make = env
+    live = root / "daily-social" / "2026-12-08"
+    write_pack(live, "2026-12-08", identity_review_note=REJECT_NOTE)
+    b, _ = make()
+    assert b.approve("2026-12-08", "Social", force=True) == 1
+    assert not (live / "APPROVED.json").exists()
+    assert "IDENTITY_REVIEW_REQUIRED" in " ".join(log(root)[-1]["reasons"])
+    # force still cannot skip reviews; reviewed-items clears and approves
+    assert b.approve("2026-12-08", "Social", force=True, reviewed_items=["a", "b"]) == 0
+    assert (live / "APPROVED.json").is_file()
+    assert dpb.validate_pack(live, lambda p: 5.0)["ok"]
+
+
+def test_replace_item_rewrites_provider_json(env):
+    root, _, make = env
+    live = root / "daily-social" / "2026-12-08"
+    write_pack(live, "2026-12-08")
+    old_provider = live / "media" / "EN-still.png.provider.json"
+    old_provider.write_text(json.dumps({
+        "prompt": "old still prompt", "target": str(live / "media" / "EN-still.png"),
+        "v2OutputSha256": hashlib.sha256((live / "media" / "EN-still.png").read_bytes()).hexdigest(),
+    }))
+    b, _ = make()
+    src = root / "incoming" / "EN-still.png"
+    new_bytes = b"png-provider-rewrite"
+    src.parent.mkdir(parents=True, exist_ok=True)
+    src.write_bytes(new_bytes)
+    sha = hashlib.sha256(new_bytes).hexdigest()
+    (src.parent / (src.name + ".v2provenance.json")).write_text(json.dumps({
+        "lora_sha256": KOHYA, "output_sha256": sha, "execution_status": "success",
+        "prompt": "new still prompt from sidecar",
+    }))
+    (src.parent / (src.name + ".provider.json")).write_text(json.dumps({
+        "prompt": "new still prompt from sidecar", "target": str(src),
+        "v2OutputSha256": sha,
+    }))
+    assert b.replace_item("2026-12-08", "a", src, "Research") == 0
+    rec = json.loads((live / "media" / "EN-still.png.provider.json").read_text())
+    assert rec["v2OutputSha256"] == sha
+    assert rec["output_sha256"] == sha
+    assert rec["prompt"] == "new still prompt from sidecar"
+    assert rec["target"].endswith("EN-still.png")
+    assert "incoming" not in rec["target"].replace("/", "\\")
+    backups = list((root / "daily-social").glob("2026-12-08-itemprev-*/a/EN-still.png.provider.json"))
+    assert backups
+    assert json.loads(backups[0].read_text())["prompt"] == "old still prompt"
+
+
+def test_cleanup_prunes_itemprev_and_old_replace_staging(env):
+    root, clock, make = env
+    social = root / "daily-social"
+    for stamp in ("20261201-010000", "20261202-010000", "20261203-010000"):
+        folder = social / f"2026-12-08-itemprev-{stamp}" / "a"
+        folder.mkdir(parents=True)
+        (folder / "EN-still.png").write_bytes(b"old")
+    old_stage = social / "2026-12-08.replace-staging-20261129-010000"
+    (old_stage / "daily-social" / "2026-12-08").mkdir(parents=True)
+    (old_stage / "daily-social" / "2026-12-08" / "marker.txt").write_text("stale")
+    fresh_stage = social / "2026-12-08.replace-staging-20261203-010000"
+    (fresh_stage / "daily-social" / "2026-12-08").mkdir(parents=True)
+    (fresh_stage / "daily-social" / "2026-12-08" / "marker.txt").write_text("fresh")
+    # mtimes: clock is 2026-12-03 22:00; make old staging look 4 days old
+    import os
+    old_ts = (clock.now() - dt.timedelta(days=4)).timestamp()
+    os.utime(old_stage, (old_ts, old_ts))
+    b, _ = make()
+    actions = b.cleanup()
+    kinds = {a["action"]: a["path"] for a in actions if "path" in a}
+    assert any(a["action"] == "deleted_itemprev" for a in actions)
+    leftover = sorted(p.name for p in social.iterdir() if "-itemprev-" in p.name)
+    assert leftover == ["2026-12-08-itemprev-20261202-010000", "2026-12-08-itemprev-20261203-010000"]
+    assert not old_stage.exists()
+    assert fresh_stage.is_dir()

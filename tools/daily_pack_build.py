@@ -85,6 +85,8 @@ EXIT_OK, EXIT_FAILED, EXIT_REFUSED, EXIT_GPU_BUSY = 0, 1, 4, 5
 DATE_DIR_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})$")
 PREV_DIR_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-prev-(.+)$")
 STAGING_DIR_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.staging-(.+)$")
+ITEMPREV_DIR_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-itemprev-(.+)$")
+REPLACE_STAGING_DIR_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.replace-staging-(.+)$")
 
 WRAPPER_SOURCE = "\n".join([
     '"""Thin entry point for the AzureInkbladeDailyPack task. Implementation: tools/daily_pack_build.py."""',
@@ -583,13 +585,13 @@ def _worst_identity_verdict(decisions: Sequence[str]) -> str | None:
 
 def identity_issues(pack_dir: Path, items: Sequence[Any] | None = None,
                     approval: Mapping[str, Any] | None = None) -> tuple[list[str], list[dict[str, Any]]]:
-    """Non-pass still identity verdicts that have not been cleared by a human review.
+    """Non-pass still or clip identity verdicts that have not been cleared by a human review.
 
-    A still is a pass only when its verdict is PASS / UNSPECIFIED_OK, or an intentional
-    scenery / not-governed skip. REJECT_REVIEW, FAIL_CLOSED, missing, unknown and malformed
-    verdicts fail the pack unless a matching human review (REVIEWS.json, APPROVED.json
-    reviews/clearedIdentityItems, or a .identity_review_record.json with
-    HUMAN_REVIEW_STATUS=APPROVED) still matches the still's sha256.
+    A still or clip is a pass only when its verdict is PASS / UNSPECIFIED_OK, or an
+    intentional scenery / not-governed skip. REJECT_REVIEW, FAIL_CLOSED, missing, unknown
+    and malformed verdicts fail the pack unless a matching human review (REVIEWS.json,
+    APPROVED.json reviews/clearedIdentityItems, or a .identity_review_record.json with
+    HUMAN_REVIEW_STATUS=APPROVED) still matches that file's sha256.
     """
     pack_dir = Path(pack_dir)
     if items is None:
@@ -604,9 +606,9 @@ def identity_issues(pack_dir: Path, items: Sequence[Any] | None = None,
             continue
         label = str(item.get("id") or item.get("slot") or item.get("label") or index)
         note = str(item.get("identity_review_note") or "")
-        still_rels = [rel for rel in _manifest_media(item) if Path(rel).suffix.lower() in STILL_EXT]
-        # Only stills are gated (PP: the six FB/IG squares). Clip-only items are not flagged from a copied note.
-        for rel in still_rels:
+        media_rels = [rel for rel in _manifest_media(item)
+                      if Path(rel).suffix.lower() in STILL_EXT or Path(rel).suffix.lower() in CLIP_EXT]
+        for rel in media_rels:
             path = pack_dir / rel
             sha = sha256_file(path) if path.is_file() else ""
             decisions = parse_identity_note_decisions(note)
@@ -667,6 +669,70 @@ def load_kohya_sidecar(image: Path) -> dict[str, Any]:
     return {}
 
 
+def _provider_beside(image: Path) -> Path | None:
+    image = Path(image)
+    for cand in (image.with_name(image.name + ".provider.json"), image.with_name(image.stem + ".provider.json")):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def write_replaced_provider_json(dest: Path, *, src: Path, sidecar: Mapping[str, Any] | None = None) -> Path:
+    """Rewrite the .provider.json beside a replaced still so it describes the new image.
+
+    The previous provider (if any) is expected to already live in the itemprev backup.
+    Path and SHA fields are updated; prompt text is taken from the new sidecar when present.
+    """
+    dest = Path(dest)
+    src = Path(src)
+    template: dict[str, Any] = {}
+    src_provider = _provider_beside(src)
+    if src_provider:
+        data = _read_json(src_provider)
+        if isinstance(data, dict):
+            template = dict(data)
+    dest_provider = dest.with_name(dest.name + ".provider.json")
+    if not template and dest_provider.is_file():
+        data = _read_json(dest_provider)
+        if isinstance(data, dict):
+            template = dict(data)
+    raw = (sidecar or {}).get("raw") if isinstance(sidecar, Mapping) else None
+    if isinstance(raw, dict):
+        prompt = (raw.get("prompt") or (raw.get("v2Provenance") or {}).get("caller_prompt")
+                  or raw.get("caller_prompt") or template.get("prompt"))
+        if prompt:
+            template["prompt"] = prompt
+        if raw.get("v2Provenance") and not template.get("v2Provenance"):
+            template["v2Provenance"] = raw["v2Provenance"]
+        for key in ("v2Profile", "v2Pipeline", "v2ExecutionId", "v2PromptId", "selectedSource"):
+            if raw.get(key) and not template.get(key):
+                template[key] = raw[key]
+    sha = sha256_file(dest)
+    resolved = str(dest.resolve()) if dest.exists() else str(dest)
+    template["target"] = resolved
+    for key in ("IMAGE_PATH", "image_path", "output_path"):
+        if key in template or key in SIDECAR_PATH_KEYS:
+            if key in template or key in {"output_path", "IMAGE_PATH"}:
+                if key in template or template.get(key) is not None:
+                    template[key] = resolved
+    # Always record the live path and the new bytes.
+    template["output_path"] = resolved
+    template["IMAGE_PATH"] = resolved
+    template["v2OutputSha256"] = sha
+    template["output_sha256"] = sha
+    try:
+        from PIL import Image
+        with Image.open(dest) as img:
+            template["width"] = img.width
+            template["height"] = img.height
+            if isinstance(template.get("v2Provenance"), dict):
+                template["v2Provenance"]["resolution"] = [img.width, img.height]
+    except Exception:
+        pass
+    _write_json(dest_provider, template)
+    return dest_provider
+
+
 def reviews_path(pack: Path) -> Path:
     return Path(pack) / REVIEWS_NAME
 
@@ -696,14 +762,19 @@ def read_item_reviews(pack: Path) -> dict[str, dict[str, Any]]:
 
 
 def item_review_clears(pack: Path, item_id: str, sha: str) -> bool:
-    """A per-item review clears a non-pass verdict only while the still's sha256 still matches."""
+    """A per-item review clears a non-pass verdict only while the reviewed file's sha256 still matches."""
     rec = read_item_reviews(pack).get(item_id)
     if not isinstance(rec, dict):
         return False
     verdict = str(rec.get("verdict") or "pass").strip().lower()
     if verdict not in {"pass", "passed", "ok", "approve", "approved"}:
         return False
-    return str(rec.get("sha256") or rec.get("imageSha256") or "").strip().lower() == str(sha or "").lower()
+    want = str(sha or "").strip().lower()
+    shas = {str(rec.get("sha256") or rec.get("imageSha256") or "").strip().lower()}
+    for entry in rec.get("files") or []:
+        if isinstance(entry, dict):
+            shas.add(str(entry.get("sha256") or entry.get("imageSha256") or "").strip().lower())
+    return bool(want) and want in shas
 
 
 def write_item_review(pack: Path, rec: Mapping[str, Any]) -> dict[str, Any]:
@@ -1025,11 +1096,16 @@ class PackBuilder:
             if not item_id:
                 continue
             item = by_id.get(item_id)
-            still_rels = [rel for rel in _manifest_media(item or {}) if Path(rel).suffix.lower() in STILL_EXT] if item else []
-            rel = still_rels[0] if still_rels else ""
-            path = pack / rel if rel else None
-            sha = sha256_file(path) if path is not None and path.is_file() else ""
-            rec = {"id": item_id, "by": by, "when": when, "verdict": verdict, "sha256": sha, "media": rel, "date": date}
+            rels = [rel for rel in _manifest_media(item or {})
+                    if Path(rel).suffix.lower() in STILL_EXT or Path(rel).suffix.lower() in CLIP_EXT] if item else []
+            files = []
+            for rel in rels:
+                path = pack / rel
+                sha = sha256_file(path) if path.is_file() else ""
+                files.append({"media": rel, "sha256": sha})
+            primary = files[0] if files else {"media": "", "sha256": ""}
+            rec = {"id": item_id, "by": by, "when": when, "verdict": verdict,
+                   "sha256": primary["sha256"], "media": primary["media"], "files": files, "date": date}
             write_item_review(pack, rec)
             recorded.append(rec)
         return recorded
@@ -1108,7 +1184,7 @@ class PackBuilder:
                     if reviewed_items:
                         reviewed = self._record_reviews(pack, date, by, reviewed_items, verdict="pass")
                     ident, flagged = identity_issues(pack)
-                    if ident and not force:
+                    if ident:
                         record.update(result="approve_failed",
                                       reasons=["IDENTITY_REVIEW_REQUIRED", *ident[:20]],
                                       pendingIdentity=flagged)
@@ -1236,6 +1312,7 @@ class PackBuilder:
                         shutil.copy2(side_src, dest.with_name(dest.name + ".v2provenance.json"))
                     else:
                         shutil.copy2(side_src, dest.with_name(dest.name + Path(side_src).name[len(src.name):] if Path(side_src).name.startswith(src.name) else dest.name + ".v2provenance.json"))
+            write_replaced_provider_json(dest, src=src, sidecar=sidecar)
         check = validate_pack(staged, self.probe)
         record.update(backupDir=str(backup), stagingDir=str(stage_root), newSha256=sha256_file(src),
                       loraSha256=sidecar.get("lora_sha256"), by=by)
@@ -1362,18 +1439,19 @@ class PackBuilder:
                 "candidates": [p.name for p in self._newest(list(prev_folders) + list(stage_folders))]}
 
     def cleanup(self) -> list[dict[str, Any]]:
-        """Keep the newest 2 -prev- folders per date; delete staging older than 3 days. Never delete live or approved packs."""
+        """Keep the newest 2 -prev- / -itemprev- folders per date; delete staging and replace-staging older than 3 days. Never delete live or approved packs."""
         actions: list[dict[str, Any]] = []
         if not self.social.is_dir():
             return actions
         cutoff = self.now() - dt.timedelta(days=STAGING_MAX_AGE_DAYS)
         prevs: dict[str, list[Path]] = {}
+        itemprevs: dict[str, list[Path]] = {}
         for child in list(self.social.iterdir()):
             if not child.is_dir():
                 continue
             if DATE_DIR_RE.match(child.name):
                 continue  # live pack
-            matched = STAGING_DIR_RE.match(child.name)
+            matched = STAGING_DIR_RE.match(child.name) or REPLACE_STAGING_DIR_RE.match(child.name)
             if matched:
                 staged = child / "daily-social" / matched.group(1)
                 if read_approval(child) or read_approval(staged):
@@ -1381,26 +1459,33 @@ class PackBuilder:
                 if self._mtime(child) < cutoff:
                     try:
                         shutil.rmtree(child)
-                        actions.append({"action": "deleted_staging", "path": child.name})
+                        kind = "deleted_replace_staging" if "replace-staging" in child.name else "deleted_staging"
+                        actions.append({"action": kind, "path": child.name})
                     except OSError as exc:
                         actions.append({"action": "delete_failed", "path": child.name, "error": str(exc)})
                 continue
             matched = PREV_DIR_RE.match(child.name)
             if matched:
                 prevs.setdefault(matched.group(1), []).append(child)
-        for folders in prevs.values():
-            protected = [p for p in folders if read_approval(p)]
-            others = [p for p in folders if p not in protected]
-            others.sort(key=lambda p: (p.name, self._mtime(p)), reverse=True)
-            for path in others[PREV_KEEP:]:
-                if DATE_DIR_RE.match(path.name) or read_approval(path):
-                    continue
-                try:
-                    shutil.rmtree(path)
-                    actions.append({"action": "deleted_prev", "path": path.name})
-                except OSError as exc:
-                    actions.append({"action": "delete_failed", "path": path.name, "error": str(exc)})
-            _ = protected  # kept regardless of age or count
+                continue
+            matched = ITEMPREV_DIR_RE.match(child.name)
+            if matched:
+                itemprevs.setdefault(matched.group(1), []).append(child)
+        def _prune(buckets: dict[str, list[Path]], action: str) -> None:
+            for folders in buckets.values():
+                protected = [p for p in folders if read_approval(p)]
+                others = [p for p in folders if p not in protected]
+                others.sort(key=lambda p: (p.name, self._mtime(p)), reverse=True)
+                for path in others[PREV_KEEP:]:
+                    if DATE_DIR_RE.match(path.name) or read_approval(path):
+                        continue
+                    try:
+                        shutil.rmtree(path)
+                        actions.append({"action": action, "path": path.name})
+                    except OSError as exc:
+                        actions.append({"action": "delete_failed", "path": path.name, "error": str(exc)})
+        _prune(prevs, "deleted_prev")
+        _prune(itemprevs, "deleted_itemprev")
         return actions
 
     # -- one date
