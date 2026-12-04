@@ -172,6 +172,12 @@ CleanupFailure = V2CleanupFailure
 LORA_KEY_NOT_LOADED_NEEDLE = "lora key not loaded"
 COMFYUI_LOG_PATH_ENV = "COMFYUI_LOG_PATH"
 COMFYUI_LOG_DIR_DEFAULT = Path(r"C:\Users\David\ComfyUI-Launch\logs")
+
+# Wait budget for a V2 SDXL render (HttpComfyUIExecutionClient.wait_for_completion).
+# 30s was too tight: a warm main-posts render took ~28.5s, so a cold load or a shared GPU times out.
+# The cap is always finite (fail closed). $V2_WAIT_MAX_SECONDS may raise it or lower it, never disable it.
+V2_WAIT_MAX_SECONDS_DEFAULT = 180.0
+V2_WAIT_MAX_SECONDS_ENV = "V2_WAIT_MAX_SECONDS"
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
@@ -203,6 +209,29 @@ def assert_lora_keys_loaded(prompt_id: str, *sources: Any) -> None:
             f"ComfyUI reported {len(hits)} 'lora key not loaded' line(s) for prompt {prompt_id}; the LoRA was not "
             f"applied, so the render is rejected (fail closed). First: {hits[0][:200]}"
         )
+
+
+def resolve_v2_wait_max_seconds(explicit: Any = None) -> float:
+    """Seconds to wait for one V2 SDXL render. Explicit value, else $V2_WAIT_MAX_SECONDS, else 180.
+
+    The result is always a finite number > 0. Invalid, non-positive, NaN or infinite values (from the
+    argument or the env var) fall back to the 180s default so a typo cannot mean 'wait forever'.
+    """
+    seconds: Any
+    if explicit is not None:
+        seconds = explicit
+    else:
+        raw = os.environ.get(V2_WAIT_MAX_SECONDS_ENV)
+        if raw is None or str(raw).strip() == "":
+            return V2_WAIT_MAX_SECONDS_DEFAULT
+        seconds = raw
+    try:
+        value = float(seconds)
+    except (TypeError, ValueError):
+        return V2_WAIT_MAX_SECONDS_DEFAULT
+    if value != value or value in (float("inf"), float("-inf")) or value <= 0:
+        return V2_WAIT_MAX_SECONDS_DEFAULT
+    return value
 
 
 def resolve_comfyui_log_path(explicit: Any = None) -> Optional[Path]:
@@ -516,8 +545,8 @@ class HttpComfyUIExecutionClient:
             self._log_marks[prompt_id] = mark
         return prompt_id
 
-    def wait_for_completion(self, prompt_id: str, *, poll_interval: float = 0.5, max_seconds: float = 30.0) -> None:
-        deadline = time.time() + max(0.1, max_seconds)
+    def wait_for_completion(self, prompt_id: str, *, poll_interval: float = 0.5, max_seconds: Optional[float] = None) -> None:
+        deadline = time.time() + resolve_v2_wait_max_seconds(max_seconds)
         while time.time() < deadline:
             try:
                 history = self._get(f"/history/{prompt_id}")
@@ -582,7 +611,7 @@ class HttpComfyUIExecutionClient:
 class V2ExecutionContext:
     required_vram_bytes: int = GPU_MIN_FREE_VRAM_BYTES
     poll_interval_seconds: float = 0.5
-    max_poll_seconds: float = 30.0
+    max_poll_seconds: float = V2_WAIT_MAX_SECONDS_DEFAULT
     allow_ollama_idle_cleanup: bool = False  # explicit policy opt-in only
     # When the execution owns an Ollama model it loaded, its name is recorded so
     # cleanup can request a normal stop (never a force kill).
