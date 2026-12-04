@@ -15299,18 +15299,18 @@ def remove_leading_chapter_heading(text: str, title: str, chapter: int) -> str:
 def post_chapter_author_note(current_abbr: str = "") -> str:
     current_title = NOVEL_NAMES.get(story_key(current_abbr), "").strip() or "[Novel Title]"
     series_links = [
-        ("âš”ï¸", "The Hundredfold Path", ROYAL_ROAD_URLS["HP"]),
-        ("ðŸŒŒ", "Eternal Nexus", ROYAL_ROAD_URLS["EN"]),
-        ("ðŸ”¥", "Soulforge Era", ROYAL_ROAD_URLS["SF"]),
-        ("ðŸŒ ", "Heavenly Ascension System", ROYAL_ROAD_URLS["HA"]),
+        ("⚔️", "The Hundredfold Path", ROYAL_ROAD_URLS["HP"]),
+        ("🌌", "Eternal Nexus", ROYAL_ROAD_URLS["EN"]),
+        ("🔥", "Soulforge Era", ROYAL_ROAD_URLS["SF"]),
+        ("🌠", "Heavenly Ascension System", ROYAL_ROAD_URLS["HA"]),
     ]
     series_lines = "\n".join(
-        f"{icon} {name} â†’ Read on Royal Road: {url}"
+        f"{icon} {name} → Read on Royal Road: {url}"
         for icon, name, url in series_links
     )
     return f"""A note from azure inkblade
 
-âœ¦ Author's Note âœ¦
+✦ Author's Note ✦
 Thanks for reading this chapter of {current_title}!
 
 If you're enjoying the story, don't forget to check out my other ongoing series:
@@ -15318,15 +15318,15 @@ If you're enjoying the story, don't forget to check out my other ongoing series:
 {series_lines}
 
 For early access chapters, exclusive lore, and bonus content, join us on Patreon:
-ðŸ‘‰ Patreon - Azure Inkblade: {PATREON_URL}
+👉 Patreon - Azure Inkblade: {PATREON_URL}
 
 Stay connected and catch news, teasers, and updates here:
-ðŸŽ¥ YouTube: {YOUTUBE_SOCIAL_URL}
-ðŸŽµ TikTok: {TIKTOK_URL}
-ðŸ“¸ Instagram: {INSTAGRAM_URL}
-âœ¦ X (Twitter): {X_URL}
+🎥 YouTube: {YOUTUBE_SOCIAL_URL}
+🎵 TikTok: {TIKTOK_URL}
+📸 Instagram: {INSTAGRAM_URL}
+✦ X (Twitter): {X_URL}
 
-Your support-whether through comments, ratings, or favorites-keeps these stories alive. Let's continue this journey together toward ascension! âœ¨"""
+Your support-whether through comments, ratings, or favorites-keeps these stories alive. Let's continue this journey together toward ascension! ✨"""
 
 
 def royal_road_chapter_rating_cta(abbr: str, chapter: int | str = "", title: str = "", text: str = "") -> str:
@@ -15356,9 +15356,7 @@ def royal_road_chapter_rating_cta(abbr: str, chapter: int | str = "", title: str
                 return cta
         except Exception:
             pass
-    beats = visual_sentences(chapter_text, 2, title) if chapter_text else []
-    moment = clean_teaser_text(beats[0] if beats else title, 120, max_words=18)
-    return f"If you enjoyed {moment}, a quick rating, favorite, or comment on Royal Road helps more readers find the story. Thank you for reading."
+    return "If you enjoyed this chapter, a quick rating, favorite, or comment on Royal Road helps more readers find the story. Thank you for reading."
 
 
 def enhanced_post_chapter_author_note(current_abbr: str = "", chapter: int | str = "", title: str = "", text: str = "") -> str:
