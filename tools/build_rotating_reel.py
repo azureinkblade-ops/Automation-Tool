@@ -6,12 +6,19 @@ High 4.1 + silent AAC MP4. Music is never added. Output and scratch must sit
 outside the pack. Input must be an approved pack or one that passes
 validate_pack; missing or short media fails closed.
 
+All four novels' TikTok items must be ready with a Wan clip, checked through
+validate_pack and the pack's wan_22 provenance records (presented SHA ->
+SOCIAL_READY media record -> wan_22 I2V job). If any novel is missing, not
+ready or not Wan, nothing is written and the run exits EXIT_INCOMPLETE with a
+REEL_INCOMPLETE flag naming the novels. A partial reel is never built.
+
 Spec: ComfyUI-Launch/video-rnd-20261203/REEL_SPEC.md
 """
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import shutil
 import subprocess
@@ -29,6 +36,11 @@ MIN_SECONDS, MAX_SECONDS = 60.0, 90.0
 TARGET_MIN, TARGET_MAX = 65.0, 75.0
 CLIP_MIN_SECONDS = MIN_SOCIAL_VIDEO_SECONDS
 DEFAULT_NOVELS = ("EN", "HP", "HA", "SF")
+REQUIRED_NOVELS = DEFAULT_NOVELS
+# Label baseline: y=1500 on a 1920-tall frame (clear of the TikTok/IG caption and button overlay),
+# scaled proportionally for other heights.
+LABEL_Y_REF, LABEL_REF_HEIGHT = 1500, 1920
+WAN_BACKEND = "wan_22"
 DEFAULT_XFADE = 0.5
 DEFAULT_CARD = 2.5
 DEFAULT_KB = 4.5
@@ -53,10 +65,27 @@ HOLD_STATUSES = frozenset({"held", "media_hold", "MEDIA_HOLD", "hold"})
 
 EXIT_OK = 0
 EXIT_FAILED = 1
+EXIT_INCOMPLETE = 3
+REEL_INCOMPLETE = "REEL_INCOMPLETE"
 
 
 class ReelError(Exception):
     """Fail-closed reel error; the message is safe to print."""
+
+
+class ReelIncomplete(ReelError):
+    """One or more required novels lack a ready Wan TikTok clip. Nothing is built."""
+
+    def __init__(self, problems: Mapping[str, Sequence[str]], order: Sequence[str] = REQUIRED_NOVELS) -> None:
+        rank = {n: i for i, n in enumerate(order)}
+        self.problems = {n: list(problems[n]) for n in sorted(problems, key=lambda n: (rank.get(n, 99), n))}
+        self.missing_novels = list(self.problems)
+        detail = ";".join(f"{n}=" + "|".join(r) for n, r in self.problems.items())
+        super().__init__(f"{REEL_INCOMPLETE}:missing={','.join(self.missing_novels)}:{detail}")
+
+    def report(self) -> dict[str, Any]:
+        return {"ok": False, "flag": REEL_INCOMPLETE, "missing_novels": self.missing_novels,
+                "reasons": self.problems, "output_written": False}
 
 
 def _font(path: str, size: int) -> ImageFont.ImageFont:
@@ -208,75 +237,188 @@ def pack_is_usable(pack: Path, *, probe: Callable[[Path], float | None] | None =
     if not approved:
         reasons.append("PACK_NOT_APPROVED")
     return False, reasons, approval
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _load_json_dir(folder: Path) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    if not folder.is_dir():
+        return out
+    for path in sorted(folder.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict):
+            out.append(data)
+    return out
+
+
+def _workflow_novel_matches(workflow: str, novel: str) -> bool:
+    head = workflow.split("|", 1)[0]
+    return f"-{novel}-" in f"-{head}-"
+
+
+def wan_provenance_problems(media: Path, clip: Path, novel: str | None = None) -> list[str]:
+    """Trace the pack clip to a SOCIAL_READY wan_22 media record and a READY wan_22 I2V job. [] when it checks out."""
+    store = Path(media) / WAN_BACKEND
+    sha = _sha256(clip).lower()
+    records = [r for r in _load_json_dir(store / "media_records")
+               if sha in {str(r.get("presented_video_sha256") or "").lower(), str(r.get("asset_sha256") or "").lower()}]
+    if not records:
+        return ["WAN_PROVENANCE_MISSING"]
+    if novel:
+        own = [r for r in records if _workflow_novel_matches(str(r.get("workflow_id") or ""), novel)]
+        if not own:
+            return ["WAN_RECORD_OTHER_NOVEL:" + ",".join(sorted({str(r.get("workflow_id") or "") for r in records}))]
+        records = own
+    record = records[-1]
+    problems: list[str] = []
+    outcome = str(record.get("outcome") or "")
+    if outcome != "SOCIAL_READY" or str(record.get("state") or "") != "READY":
+        problems.append(f"WAN_RECORD_NOT_SOCIAL_READY:{outcome or 'EMPTY'}")
+    workflow = str(record.get("workflow_id") or "")
+    if f"|{WAN_BACKEND}|" not in workflow:
+        problems.append(f"NOT_WAN:workflow={workflow or 'EMPTY'}")
+    job_id = str(record.get("i2v_job_id") or "")
+    jobs = [j for j in _load_json_dir(store / "i2v_jobs")
+            if job_id and job_id in {str(j.get("video_job_id") or ""), str((j.get("result") or {}).get("video_job_id") or "")}]
+    if not jobs:
+        problems.append("WAN_I2V_JOB_MISSING")
+        return problems
+    job = jobs[-1]
+    result = job.get("result") if isinstance(job.get("result"), dict) else {}
+    backend = str(job.get("backend_id") or result.get("backend_id") or "")
+    if backend != WAN_BACKEND:
+        problems.append(f"NOT_WAN:backend={backend or 'EMPTY'}")
+    if str(job.get("state") or "") != "READY":
+        problems.append(f"WAN_I2V_JOB_NOT_READY:{job.get('state')}")
+    raw = str(record.get("raw_video_sha256") or "").lower()
+    if not raw or raw != str(result.get("video_sha256") or job.get("result_video_sha256") or "").lower():
+        problems.append("WAN_RAW_SHA_MISMATCH")
+    return problems
+
+
+def _validation_reasons_for(reasons: Sequence[str], novel: str, clip_rels: Sequence[str]) -> list[str]:
+    item_id = f"{novel}-tiktok"
+    hits = []
+    for reason in reasons:
+        text = str(reason)
+        if item_id in text or any(rel and rel in text for rel in clip_rels):
+            hits.append(f"VALIDATION:{text}")
+    return hits
+
+
 def collect_reel_inputs(pack: Path, novels: Sequence[str], *,
                         ffprobe: str | None = None,
-                        probe: Callable[[Path], float | None] | None = None) -> dict[str, Any]:
-    """Resolve and gate pack media. Raises ReelError on any fail-closed condition."""
+                        probe: Callable[[Path], float | None] | None = None,
+                        required: Sequence[str] = REQUIRED_NOVELS) -> dict[str, Any]:
+    """Resolve and gate pack media.
+
+    Every required novel (EN, HP, HA, SF) must have a ready TikTok item whose clip passes validate_pack and
+    traces to wan_22 provenance; otherwise ReelIncomplete names every failing novel. Other fail-closed
+    conditions raise ReelError."""
     pack = Path(pack)
     if not pack.is_dir():
         raise ReelError(f"PACK_MISSING:{pack}")
     manifest = read_manifest(pack)
-    usable, reasons, approval = pack_is_usable(pack, probe=probe)
-    if not usable:
-        raise ReelError("PACK_NOT_APPROVED_OR_VALIDATED:" + ",".join(reasons[:12]))
+    order = list(novels)
+    wanted = order + [n for n in required if n not in order]
     items = tiktok_items(manifest)
-    missing_novels = [n for n in novels if n not in items]
-    if missing_novels:
-        raise ReelError("TIKTOK_ITEM_MISSING:" + ",".join(missing_novels))
     media = pack / "media"
-    if not media.is_dir():
-        raise ReelError(f"MEDIA_DIR_MISSING:{media}")
     fp = ffprobe
     duration_fn = probe
     if duration_fn is None:
         if not fp:
             fp = resolve_bins()[1]
         duration_fn = lambda p, _fp=fp: probe_duration(_fp, p)  # noqa: E731
+    approval = read_approval(pack)
+    approved = bool(approval) and not approval.get("invalid")
+    check = validate_pack(pack, duration_fn)
+    reasons = list(check.get("reasons") or [])
 
+    problems: dict[str, list[str]] = {}
     collected: list[dict[str, Any]] = []
-    for novel in novels:
-        item = items[novel]
+    for novel in wanted:
+        issues: list[str] = []
+        if novel not in order:
+            issues.append("NOT_IN_REEL_ORDER")
+        item = items.get(novel)
+        if item is None:
+            problems[novel] = issues + ["TIKTOK_ITEM_MISSING"]
+            continue
         status = str(item.get("status") or "").strip()
-        if status in HOLD_STATUSES or (status and status not in READY_STATUSES):
-            raise ReelError(f"TIKTOK_NOT_READY:{novel}:{status or 'EMPTY'}")
-        blob = _text_blob(item)
-        # Sidecars next to the presented clip (if any) also count.
+        if status not in READY_STATUSES or status in HOLD_STATUSES:
+            issues.append(f"TIKTOK_NOT_READY:{status or 'EMPTY'}")
+        if item.get("hold_reason"):
+            issues.append(f"TIKTOK_HELD:{item.get('hold_reason')}")
         chapter = item.get("source_chapter")
-        try:
-            clip = pick_media(media, novel, chapter, "tiktok.mp4")
-        except ReelError:
-            raise
-        for side in clip.parent.glob(clip.name + "*"):
-            if side.suffix.lower() == ".json" or side.name.endswith(".json"):
+        clip_rels = [str(m) for m in (item.get("media") or []) if str(m).lower().endswith(".mp4")]
+        issues += _validation_reasons_for(reasons, novel, clip_rels)
+        clip = still = vertical = None
+        seconds = None
+        if not media.is_dir():
+            issues.append("MEDIA_DIR_MISSING")
+        else:
+            try:
+                clip = pick_media(media, novel, chapter, "tiktok.mp4")
+            except ReelError:
+                issues.append("CLIP_MISSING")
+            for suffix, label in (("still.png", "STILL_MISSING"), ("tiktok.png", "TIKTOK_STILL_MISSING")):
+                try:
+                    found = pick_media(media, novel, chapter, suffix)
+                except ReelError:
+                    issues.append(label)
+                    found = None
+                if suffix == "still.png":
+                    still = found
+                else:
+                    vertical = found
+        if clip is not None:
+            blob = _text_blob(item)
+            for side in clip.parent.glob(clip.name + "*.json"):
                 try:
                     blob += "\n" + side.read_text(encoding="utf-8", errors="replace").lower()
                 except OSError:
                     pass
-        if _looks_like_svd(blob) and not _looks_like_wan(blob):
-            raise ReelError(f"SVD_CLIP_REFUSED:{novel}")
-        if _looks_like_svd(blob) and "social_ready" not in blob and "wan" not in blob:
-            raise ReelError(f"SVD_CLIP_REFUSED:{novel}")
-        still = pick_media(media, novel, chapter, "still.png")
-        vertical = pick_media(media, novel, chapter, "tiktok.png")
-        seconds = duration_fn(clip)
-        if seconds is None or seconds < CLIP_MIN_SECONDS:
-            raise ReelError(f"CLIP_TOO_SHORT:{novel}:{clip.name}:{seconds}")
-        collected.append({
-            "novel": novel,
-            "name": NOVEL_NAMES.get(novel, novel),
-            "chapter": chapter,
-            "item_id": item.get("id"),
-            "clip": clip,
-            "still": still,
-            "tiktok_png": vertical,
-            "clip_seconds": float(seconds),
-        })
+            if _looks_like_svd(blob):
+                issues.append("NOT_WAN:SVD_SIDECAR")
+            issues += wan_provenance_problems(media, clip, novel)
+            try:
+                seconds = duration_fn(clip)
+            except ReelError:
+                seconds = None
+            if seconds is None or seconds < CLIP_MIN_SECONDS:
+                issues.append(f"CLIP_TOO_SHORT:{clip.name}:{seconds}")
+        if issues:
+            problems[novel] = issues
+            continue
+        if novel in order:
+            collected.append({
+                "novel": novel,
+                "name": NOVEL_NAMES.get(novel, novel),
+                "chapter": chapter,
+                "item_id": item.get("id"),
+                "clip": clip,
+                "still": still,
+                "tiktok_png": vertical,
+                "clip_seconds": float(seconds),
+            })
+    if problems:
+        raise ReelIncomplete(problems, wanted)
+    if not (approved or check.get("ok")):
+        raise ReelError("PACK_NOT_APPROVED_OR_VALIDATED:" + ",".join((reasons or ["PACK_NOT_VALIDATED"])[:12] + ["PACK_NOT_APPROVED"]))
     return {
         "pack": pack,
         "manifest": manifest,
         "date": pack_date_of(pack, manifest),
-        "novels": list(novels),
-        "approval": approval,
+        "novels": order,
+        "approval": approval if approved else None,
         "items": collected,
     }
 
@@ -331,19 +473,31 @@ def write_card_png(bg: Path, out: Path, title: str, sub: str, small: str = "") -
     return out
 
 
-def write_label_png(out: Path, text: str) -> Path:
-    img = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
+def label_y(height: int = HEIGHT) -> int:
+    """Label text top: y=1500 on a 1920-tall frame, proportional for other heights."""
+    return int(round(LABEL_Y_REF * int(height) / LABEL_REF_HEIGHT))
+
+
+def write_label_png(out: Path, text: str, *, width: int = WIDTH, height: int = HEIGHT) -> Path:
+    scale = int(height) / LABEL_REF_HEIGHT
+    img = Image.new("RGBA", (int(width), int(height)), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    font = _font(FONT_BOLD, 54)
-    band_top = HEIGHT - 330
-    for i in range(170):
-        alpha = int(150 * i / 170)
-        draw.line([(0, band_top + i), (WIDTH, band_top + i)], fill=(0, 0, 0, alpha))
-    draw.rectangle([0, band_top + 170, WIDTH, HEIGHT], fill=(0, 0, 0, 150))
+    font = _font(FONT_BOLD, max(12, int(round(54 * scale))))
+    y = label_y(height)
+    fade, pad, solid = int(round(120 * scale)), int(round(24 * scale)), int(round(110 * scale))
+    # Soft band behind the label only (fade in, solid, fade out); the bottom overlay zone stays clear.
+    top = y - pad - fade
+    for i in range(fade):
+        alpha = int(150 * i / max(fade, 1))
+        draw.line([(0, top + i), (width, top + i)], fill=(0, 0, 0, alpha))
+    draw.rectangle([0, y - pad, width, y - pad + solid], fill=(0, 0, 0, 150))
+    tail = y - pad + solid
+    for i in range(fade):
+        alpha = int(150 * (1 - i / max(fade, 1)))
+        draw.line([(0, tail + i), (width, tail + i)], fill=(0, 0, 0, alpha))
     tw = draw.textlength(text, font=font)
-    # Prototype uses HEIGHT-230. Spec suggests considering y≈1500 so TikTok UI does not cover the label.
-    draw.text(((WIDTH - tw) / 2, HEIGHT - 230), text, font=font, fill=(245, 228, 170, 255),
-              stroke_width=3, stroke_fill=(0, 0, 0, 255))
+    draw.text(((width - tw) / 2, y), text, font=font, fill=(245, 228, 170, 255),
+              stroke_width=max(1, int(round(3 * scale))), stroke_fill=(0, 0, 0, 255))
     out.parent.mkdir(parents=True, exist_ok=True)
     img.save(out)
     return out
@@ -634,6 +788,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(json.dumps({k: result[k] for k in result if k != "check"} | {"check": result["check"]}, indent=2))
         return EXIT_OK
+    except ReelIncomplete as exc:
+        print(json.dumps(exc.report(), indent=2))
+        print(f"{REEL_INCOMPLETE}: missing novels {','.join(exc.missing_novels)}; no reel written. {exc}", file=sys.stderr)
+        return EXIT_INCOMPLETE
     except ReelError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_FAILED
