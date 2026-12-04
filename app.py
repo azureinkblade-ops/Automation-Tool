@@ -25148,6 +25148,16 @@ async function verifyPersistedPatreonPost(page, draft) {{
   return {{ ok: required.every(key => checks[key] === true), checks, required, pageUrl: page.url(), postId, readback: {{ bodyWords: readbackBodyWords, tierStates, paidFound: checks.paidFound, paidChecked: checks.paidChecked, mediaStatus: checks.mediaStatus }} }};
 }}
 
+async function dismissPatreonPopovers(page) {{
+  // First-run popovers ("Get more fans to join", ...) lay a backdrop over the editor and swallow clicks; close them first.
+  for (let i = 0; i < 4; i += 1) {{
+    const close = page.locator('[data-floating-ui-portal] button[data-tag^="popover-close-"]:visible').first();
+    if (!(await close.count().catch(() => 0))) break;
+    await close.click({{ timeout: 3000 }}).catch(() => null);
+    await page.waitForTimeout(400);
+  }}
+}}
+
 async function submitPatreonDraft(page, verification, draft) {{
   if (!verification || !verification.ok) return {{ submitted: false, verified: false, reason: 'pre-submit verification failed' }};
   let actionName = verification.checks.actionName;
@@ -25158,6 +25168,7 @@ async function submitPatreonDraft(page, verification, draft) {{
       return {{ submitted: false, verified: false, reason: 'Next step is unavailable' }};
     }}
     await next.click({{ timeout: 10000 }});
+    await dismissPatreonPopovers(page);
     const finalButton = page.getByRole('button', {{ name: /^(publish|schedule)( now)?$/i }}).last();
     await finalButton.waitFor({{ state: 'visible', timeout: 20000 }}).catch(() => null);
     if (!(await finalButton.count().catch(() => 0)) || !(await finalButton.isVisible().catch(() => false)) || await finalButton.isDisabled().catch(() => true)) {{
@@ -25181,6 +25192,7 @@ async function submitPatreonDraft(page, verification, draft) {{
     return {{ submitted: false, verified: false, reason: 'final action is unavailable' }};
   }}
   const beforeUrl = page.url();
+  await dismissPatreonPopovers(page);
   await action.click({{ timeout: 10000 }});
   await page.waitForTimeout(1800);
   const confirm = page.getByRole('button', {{ name: scheduled ? 'Schedule' : /publish now|publish/i, exact: scheduled }}).last();

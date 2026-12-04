@@ -144,3 +144,13 @@ def test_tier_helpers_against_snapshot_markup(tmp_path):
     assert data["ok"] and data["states"] == {"Inner Disciple": True, "Path Initiate": False} and data["trigger"] == "1 tier"
     assert data["tiersOk"] and data["tierAccess"] and data["wrongOk"] is False
     assert data["next"] is True and data["selectAll"] == 0
+
+
+def test_script_dismisses_first_run_popovers_before_final_click(tmp_path):
+    """Live failure 2026-12-03: the 'Get more fans to join' popover backdrop swallowed the Publish click."""
+    js = _release_script(tmp_path)
+    assert "async function dismissPatreonPopovers(page)" in js
+    assert 'button[data-tag^="popover-close-"]' in js
+    submit = js[js.index("async function submitPatreonDraft"):]
+    assert submit.index("await next.click") < submit.index("await dismissPatreonPopovers(page)") < submit.index("const finalButton")
+    assert submit.index("await dismissPatreonPopovers(page);\n  await action.click") > 0
