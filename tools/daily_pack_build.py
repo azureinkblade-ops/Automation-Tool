@@ -73,6 +73,10 @@ RUNNER_TIMEOUT_SECONDS = 3 * 60 * 60
 LOCK_STALE_SECONDS = 12 * 60 * 60
 LOG_KEEP = 300
 APPROVED_NAME = "APPROVED.json"
+REVIEWS_NAME = "REVIEWS.json"
+SIDECAR_PATH_KEYS = frozenset({
+    "IMAGE_PATH", "image_path", "output_path", "output_identity", "outputIdentity", "QUARANTINE_PATH",
+})
 PREV_KEEP = 2
 STAGING_MAX_AGE_DAYS = 3
 
@@ -318,8 +322,13 @@ def _manifest_media(item: Mapping[str, Any]) -> list[str]:
 
 
 def validate_pack(pack_dir: Path, probe_duration: Callable[[Path], float | None] | None = None,
-                  min_clip_seconds: float = MIN_CLIP_SECONDS) -> dict[str, Any]:
-    """Return {"ok": bool, "reasons": [...], ...}. Fails closed on anything unreadable."""
+                  min_clip_seconds: float = MIN_CLIP_SECONDS, *, check_identity: bool = True) -> dict[str, Any]:
+    """Return {"ok": bool, "reasons": [...], "identityOnly": bool, ...}. Fails closed on anything unreadable.
+
+    When check_identity is true (the default), a still whose identity verdict is not a pass
+    (REJECT_REVIEW, FAIL_CLOSED, missing, unknown, malformed) fails the pack unless a recorded
+    human review has cleared that still.
+    """
     probe = probe_duration or default_probe_duration
     pack_dir = Path(pack_dir)
     reasons: list[str] = []
@@ -384,8 +393,14 @@ def validate_pack(pack_dir: Path, probe_duration: Callable[[Path], float | None]
                     reasons.append(f"CLIP_PROBE_FAILED:{rel}")
                 elif seconds < min_clip_seconds:
                     reasons.append(f"CLIP_TOO_SHORT:{rel}:{seconds:.2f}s")
+    identity_reasons: list[str] = []
+    if check_identity:
+        identity_reasons, _flagged = identity_issues(pack_dir, items)
+        reasons.extend(identity_reasons)
+    identity_only = identity_only_reasons(reasons)
     return {"ok": not reasons, "reasons": reasons, "items": len(items), "stills": stills, "clips": clips,
-            "sourceCommit": manifest.get("sourceCommit")}
+            "sourceCommit": manifest.get("sourceCommit"), "identityOnly": identity_only,
+            "identityReasons": identity_reasons}
 
 
 def looks_gpu_busy(manifest: Mapping[str, Any] | None, output_text: str) -> str | None:
@@ -404,6 +419,387 @@ def looks_gpu_busy(manifest: Mapping[str, Any] | None, output_text: str) -> str 
             if index >= 0:
                 return text[index:index + 160].splitlines()[0]
     return None
+
+
+# ---------------------------------------------------------------- identity verdicts
+IDENTITY_PASS_DECISIONS = frozenset({"PASS", "UNSPECIFIED_OK"})
+IDENTITY_FAIL_DECISIONS = frozenset({"REJECT_REVIEW", "FAIL_CLOSED"})
+IDENTITY_SKIP_MARKERS = (
+    "IDENTITY_CHECK_SKIPPED:SCENERY_ONLY",
+    "IDENTITY_CHECK_SKIPPED:NOT_GOVERNED_DEPICTION",
+)
+IDENTITY_REVIEW_PREFIX = "IDENTITY_REVIEW_NOTE"
+PRIOR_REVIEW_SIDECAR_SUFFIX = ".identity_review_record.json"
+PRIOR_REVIEW_HASH_FIELDS = (
+    "IMAGE_SHA256", "CHARACTER_ID", "IDENTITY_CONTRACT_ID", "IDENTITY_CONTRACT_VERSION",
+    "VERIFIER_DECISION", "HUMAN_REVIEW_STATUS", "TIMESTAMP", "REVIEWER",
+)
+
+
+def is_identity_reason(reason: str) -> bool:
+    return str(reason).startswith("IDENTITY_")
+
+
+def identity_only_reasons(reasons: Sequence[str]) -> bool:
+    return bool(reasons) and all(is_identity_reason(r) for r in reasons)
+
+
+def _review_record_hash(record: Mapping[str, Any]) -> str:
+    canon = {k: str(record.get(k, "") or "").strip() for k in PRIOR_REVIEW_HASH_FIELDS}
+    canon["IMAGE_SHA256"] = canon["IMAGE_SHA256"].lower()
+    blob = json.dumps(canon, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def parse_identity_note_decisions(note: str) -> list[str]:
+    """Decision tokens from a manifest identity_review_note. Worst-case later wins the item."""
+    found: list[str] = []
+    for part in str(note or "").split("|"):
+        part = part.strip()
+        if not part:
+            continue
+        if any(marker in part for marker in IDENTITY_SKIP_MARKERS):
+            found.append("SKIPPED_OK")
+            continue
+        if IDENTITY_REVIEW_PREFIX in part or "decision=" in part.lower():
+            match = re.search(r"decision=([A-Za-z0-9_]+)", part, re.I)
+            found.append(match.group(1).upper() if match else "MALFORMED")
+            continue
+        if part.startswith("IDENTITY_"):
+            found.append("UNKNOWN")
+    return found
+
+
+def read_still_identity_decision(still: Path) -> str | None:
+    """VERIFIER_DECISION from an identity_preservation sidecar, matched by path or sha256. None if absent."""
+    still = Path(still)
+    candidates = [Path(str(still) + ".identity_preservation.json"), still.with_name(still.name + ".identity_preservation.json")]
+    data = None
+    for cand in candidates:
+        if cand.is_file():
+            data = _read_json(cand)
+            break
+    if not isinstance(data, dict) and still.is_file() and still.parent.is_dir():
+        sha = sha256_file(still).lower()
+        for cand in still.parent.glob("*.identity_preservation.json"):
+            rec = _read_json(cand)
+            if isinstance(rec, dict) and str(rec.get("IMAGE_SHA256") or "").lower() == sha:
+                data = rec
+                break
+    if not isinstance(data, dict):
+        return None
+    raw = data.get("VERIFIER_DECISION") if data.get("VERIFIER_DECISION") not in (None, "") else data.get("IDENTITY_VERIFIER_DECISION")
+    if raw is None or str(raw).strip() == "":
+        return "MALFORMED"
+    decision = str(raw).strip().upper()
+    if decision in IDENTITY_PASS_DECISIONS or decision in IDENTITY_FAIL_DECISIONS:
+        return decision
+    return "UNKNOWN"
+
+
+def _review_sidecars(still: Path) -> list[Path]:
+    still = Path(still)
+    out = [Path(str(still) + PRIOR_REVIEW_SIDECAR_SUFFIX), still.with_name(still.name + PRIOR_REVIEW_SIDECAR_SUFFIX)]
+    if still.parent.is_dir():
+        out.extend(still.parent.glob("*" + PRIOR_REVIEW_SIDECAR_SUFFIX))
+    # unique preserve order
+    seen: set[str] = set()
+    uniq: list[Path] = []
+    for path in out:
+        key = str(path)
+        if key not in seen:
+            seen.add(key)
+            uniq.append(path)
+    return uniq
+
+
+def identity_review_record_clears(still: Path, sha: str) -> bool:
+    """A human APPROVED identity review record for these exact bytes clears a non-pass verdict."""
+    want = str(sha or "").lower()
+    if not want:
+        return False
+    for side in _review_sidecars(still):
+        if not side.is_file():
+            continue
+        data = _read_json(side)
+        records: list[dict[str, Any]] = []
+        if isinstance(data, dict) and isinstance(data.get("records"), list):
+            records = [r for r in data["records"] if isinstance(r, dict)]
+        elif isinstance(data, dict):
+            records = [data]
+        for rec in records:
+            if rec.get("__invalid__"):
+                continue
+            if str(rec.get("HUMAN_REVIEW_STATUS") or "").strip().upper() != "APPROVED":
+                continue
+            if str(rec.get("IMAGE_SHA256") or "").strip().lower() != want:
+                continue
+            stored = str(rec.get("PRIOR_REVIEW_RECORD_HASH") or "").strip().lower()
+            if stored and stored != _review_record_hash(rec):
+                continue
+            return True
+    return False
+
+
+def pack_approval_clears_identity(approval: Mapping[str, Any] | None, item_id: str, sha: str) -> bool:
+    if not approval or approval.get("invalid"):
+        return False
+    want = str(sha or "").lower()
+    if not want:
+        return False
+    records = []
+    for key in ("clearedIdentityItems", "reviews"):
+        val = approval.get(key) or []
+        if isinstance(val, dict):
+            records.extend(val.values())
+        elif isinstance(val, list):
+            records.extend(val)
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        rec_sha = str(rec.get("sha256") or rec.get("imageSha256") or "").strip().lower()
+        rec_id = str(rec.get("id") or rec.get("item") or "")
+        verdict = str(rec.get("verdict") or "pass").strip().lower()
+        if verdict not in {"pass", "passed", "ok", "approve", "approved"}:
+            continue
+        if rec_sha == want and (not rec_id or rec_id == item_id):
+            return True
+    return False
+
+
+def _worst_identity_verdict(decisions: Sequence[str]) -> str | None:
+    """Return a non-pass token if any decision is not a pass/skip; else None if a pass exists; else MISSING."""
+    if not decisions:
+        return "MISSING"
+    for token, tag in (("FAIL_CLOSED", "FAIL_CLOSED"), ("REJECT_REVIEW", "REJECT_REVIEW"),
+                       ("MALFORMED", "MALFORMED"), ("UNKNOWN", "UNKNOWN")):
+        if token in decisions:
+            return tag
+    leftover = [d for d in decisions if d not in IDENTITY_PASS_DECISIONS and d != "SKIPPED_OK"]
+    if leftover:
+        return "UNKNOWN"
+    return None
+
+
+def identity_issues(pack_dir: Path, items: Sequence[Any] | None = None,
+                    approval: Mapping[str, Any] | None = None) -> tuple[list[str], list[dict[str, Any]]]:
+    """Non-pass still identity verdicts that have not been cleared by a human review.
+
+    A still is a pass only when its verdict is PASS / UNSPECIFIED_OK, or an intentional
+    scenery / not-governed skip. REJECT_REVIEW, FAIL_CLOSED, missing, unknown and malformed
+    verdicts fail the pack unless a matching human review (REVIEWS.json, APPROVED.json
+    reviews/clearedIdentityItems, or a .identity_review_record.json with
+    HUMAN_REVIEW_STATUS=APPROVED) still matches the still's sha256.
+    """
+    pack_dir = Path(pack_dir)
+    if items is None:
+        manifest = _read_json(pack_dir / "manifest.json")
+        items = manifest.get("items") if isinstance(manifest, dict) and isinstance(manifest.get("items"), list) else []
+    if approval is None:
+        approval = read_approval(pack_dir)
+    reasons: list[str] = []
+    cleared_or_flagged: list[dict[str, Any]] = []
+    for index, item in enumerate(items or []):
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("id") or item.get("slot") or item.get("label") or index)
+        note = str(item.get("identity_review_note") or "")
+        still_rels = [rel for rel in _manifest_media(item) if Path(rel).suffix.lower() in STILL_EXT]
+        # Only stills are gated (PP: the six FB/IG squares). Clip-only items are not flagged from a copied note.
+        for rel in still_rels:
+            path = pack_dir / rel
+            sha = sha256_file(path) if path.is_file() else ""
+            decisions = parse_identity_note_decisions(note)
+            sidecar = read_still_identity_decision(path) if path.is_file() else None
+            if sidecar:
+                decisions.append(sidecar)
+            if not decisions:
+                verdict = "MISSING"
+            else:
+                verdict = _worst_identity_verdict(decisions) or ""
+            if not verdict:
+                continue
+            rec = {"id": label, "media": rel, "sha256": sha, "verdict": verdict, "note": note}
+            if sha and (identity_review_record_clears(path, sha)
+                        or pack_approval_clears_identity(approval, label, sha)
+                        or item_review_clears(pack_dir, label, sha)):
+                continue
+            reasons.append(f"IDENTITY_{verdict}:{label}:{rel}")
+            cleared_or_flagged.append(rec)
+    return reasons, cleared_or_flagged
+
+
+def load_kohya_sidecar(image: Path) -> dict[str, Any]:
+    """Load a Research/V2 provenance sidecar next to a still. Accepts .v2provenance.json and provider.json."""
+    image = Path(image)
+    names = [
+        image.with_name(image.name + ".v2provenance.json"),
+        image.with_suffix(".v2provenance.json"),
+        image.with_name(image.stem + ".v2provenance.json"),
+        image.with_name(image.name + ".provider.json"),
+        image.with_name(image.stem + ".provider.json"),
+    ]
+    if image.parent.is_dir():
+        names.extend(sorted(image.parent.glob(image.name + "*.json")))
+        names.extend(sorted(image.parent.glob(image.stem + "*provenance*.json")))
+    seen: set[str] = set()
+    for cand in names:
+        key = str(cand.resolve()) if cand.exists() else str(cand)
+        if key in seen:
+            continue
+        seen.add(key)
+        if not cand.is_file():
+            continue
+        data = _read_json(cand)
+        if not isinstance(data, dict):
+            continue
+        nested = data.get("v2Provenance") if isinstance(data.get("v2Provenance"), dict) else {}
+        v2 = data.get("v2") if isinstance(data.get("v2"), dict) else {}
+        lora = (data.get("lora_sha256") or nested.get("lora_sha256") or v2.get("lora_sha256")
+                or data.get("loraSha256") or "")
+        out_sha = (data.get("output_sha256") or data.get("v2OutputSha256") or nested.get("output_sha256")
+                   or v2.get("output_sha256") or "")
+        status = str(data.get("execution_status") or nested.get("execution_status") or v2.get("execution_status")
+                     or data.get("status") or "success")
+        if lora or out_sha:
+            return {"path": cand, "lora_sha256": str(lora).upper(), "output_sha256": str(out_sha).lower(),
+                    "execution_status": status, "raw": data}
+    return {}
+
+
+def reviews_path(pack: Path) -> Path:
+    return Path(pack) / REVIEWS_NAME
+
+
+def read_item_reviews(pack: Path) -> dict[str, dict[str, Any]]:
+    """Per-item human reviews from REVIEWS.json, falling back to APPROVED.json reviews/clearedIdentityItems."""
+    out: dict[str, dict[str, Any]] = {}
+    data = _read_json(reviews_path(pack))
+    if isinstance(data, dict):
+        items = data.get("items")
+        if isinstance(items, dict):
+            for key, rec in items.items():
+                if isinstance(rec, dict):
+                    out[str(key)] = rec
+        for rec in data.get("reviews") or []:
+            if isinstance(rec, dict) and rec.get("id"):
+                out[str(rec["id"])] = rec
+    approval = _read_json(Path(pack) / APPROVED_NAME)
+    if isinstance(approval, dict):
+        extra = approval.get("reviews") or approval.get("clearedIdentityItems") or []
+        if isinstance(extra, dict):
+            extra = extra.values()
+        for rec in extra:
+            if isinstance(rec, dict) and rec.get("id") and str(rec["id"]) not in out:
+                out[str(rec["id"])] = rec
+    return out
+
+
+def item_review_clears(pack: Path, item_id: str, sha: str) -> bool:
+    """A per-item review clears a non-pass verdict only while the still's sha256 still matches."""
+    rec = read_item_reviews(pack).get(item_id)
+    if not isinstance(rec, dict):
+        return False
+    verdict = str(rec.get("verdict") or "pass").strip().lower()
+    if verdict not in {"pass", "passed", "ok", "approve", "approved"}:
+        return False
+    return str(rec.get("sha256") or rec.get("imageSha256") or "").strip().lower() == str(sha or "").lower()
+
+
+def write_item_review(pack: Path, rec: Mapping[str, Any]) -> dict[str, Any]:
+    """Upsert one item review into REVIEWS.json. Also mirrors it into APPROVED.json if that marker exists."""
+    pack = Path(pack)
+    path = reviews_path(pack)
+    data = _read_json(path)
+    if not isinstance(data, dict):
+        data = {"date": pack.name, "items": {}}
+    items = data.get("items")
+    if not isinstance(items, dict):
+        items = {}
+        data["items"] = items
+    item_id = str(rec["id"])
+    stored = dict(rec)
+    items[item_id] = stored
+    data["date"] = data.get("date") or pack.name
+    _write_json(path, data)
+    approval_path = pack / APPROVED_NAME
+    if approval_path.is_file():
+        approval = _read_json(approval_path)
+        if isinstance(approval, dict) and not approval.get("invalid"):
+            reviews = approval.get("reviews")
+            if not isinstance(reviews, list):
+                reviews = []
+            reviews = [r for r in reviews if not (isinstance(r, dict) and r.get("id") == item_id)]
+            reviews.append(stored)
+            approval["reviews"] = reviews
+            _write_json(approval_path, approval)
+    return stored
+
+
+SIDECAR_SHA_KEYS = frozenset({
+    "output_sha256", "OUTPUT_SHA256", "IMAGE_SHA256", "image_sha256", "lora_sha256", "LORA_SHA256",
+    "v2OutputSha256", "presented_video_sha256", "raw_video_sha256", "source_image_sha256",
+    "asset_sha256", "checkpoint_sha256", "generation_spec_sha256", "workflow_template_sha256",
+    "resolved_workflow_sha256", "PRIOR_REVIEW_RECORD_HASH",
+})
+
+
+def _relocate_sidecar_path(value: str, pack: Path, from_roots: Sequence[Path]) -> str:
+    pack = Path(pack)
+    for root in from_roots:
+        root_s = str(Path(root))
+        if value.startswith(root_s):
+            suffix = value[len(root_s):].lstrip("\\/")
+            return str((pack / suffix).resolve()) if pack.exists() else str(pack / suffix)
+    name = Path(value).name
+    live = pack / "media" / name
+    if name and live.is_file():
+        normalized = value.replace("\\", "/")
+        if "daily-social" in normalized or ".staging-" in normalized or pack.name in normalized:
+            return str(live.resolve())
+    return value
+
+
+def rewrite_sidecar_paths(pack: Path, from_roots: Sequence[Path] | None = None) -> int:
+    """Rewrite IMAGE_PATH / output_path / output_identity in sidecars to the live pack path.
+
+    Changes only path fields, never SHA fields. Returns the number of files updated.
+    """
+    pack = Path(pack)
+    if not pack.is_dir():
+        return 0
+    roots = [Path(r) for r in (from_roots or [])]
+    skip_names = {APPROVED_NAME, REVIEWS_NAME, "manifest.json"}
+    changed = 0
+    for side in pack.rglob("*.json"):
+        if side.name in skip_names:
+            continue
+        data = _read_json(side)
+        if not isinstance(data, dict):
+            continue
+
+        def walk(obj: Any) -> bool:
+            dirty = False
+            if isinstance(obj, dict):
+                for key, val in list(obj.items()):
+                    if key in SIDECAR_SHA_KEYS:
+                        continue
+                    if key in SIDECAR_PATH_KEYS and isinstance(val, str) and val:
+                        relocated = _relocate_sidecar_path(val, pack, roots)
+                        if relocated != val:
+                            obj[key] = relocated
+                            dirty = True
+                    elif isinstance(val, (dict, list)):
+                        dirty = walk(val) or dirty
+            elif isinstance(obj, list):
+                for entry in obj:
+                    dirty = walk(entry) or dirty
+            return dirty
+
+        if walk(data):
+            _write_json(side, data)
+            changed += 1
+    return changed
 
 
 # ---------------------------------------------------------------- approval
@@ -534,11 +930,36 @@ class PackBuilder:
     def pack_passes(self, date: str) -> dict[str, Any]:
         pack = self.social / date
         if not pack.is_dir():
-            return {"ok": False, "reasons": ["PACK_MISSING"]}
+            return {"ok": False, "reasons": ["PACK_MISSING"], "identityOnly": False}
         return validate_pack(pack, self.probe)
 
+    def classify_pack(self, date: str) -> tuple[str, list[str]]:
+        """passing | needs_review | missing | invalid."""
+        pack = self.social / date
+        if not pack.is_dir():
+            return "missing", ["PACK_MISSING"]
+        check = validate_pack(pack, self.probe)
+        if check["ok"]:
+            return "passing", []
+        if check.get("identityOnly") or identity_only_reasons(check["reasons"]):
+            return "needs_review", list(check["reasons"])
+        return "invalid", list(check["reasons"])
+
     def missing_dates(self, window: Sequence[str]) -> list[str]:
-        return [d for d in window if not self.pack_passes(d)["ok"]]
+        # Live packs that only need a human identity review are present; they are not rebuilt.
+        return [d for d in window if self.classify_pack(d)[0] in {"missing", "invalid"}]
+
+    def needs_review_dates(self, window: Sequence[str]) -> list[str]:
+        return [d for d in window if self.classify_pack(d)[0] == "needs_review"]
+
+    def needs_review_items(self, window: Sequence[str]) -> dict[str, list[dict[str, Any]]]:
+        out: dict[str, list[dict[str, Any]]] = {}
+        for date in window:
+            if self.classify_pack(date)[0] != "needs_review":
+                continue
+            _reasons, flagged = identity_issues(self.social / date)
+            out[date] = flagged
+        return out
 
     def list_approved(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -572,11 +993,17 @@ class PackBuilder:
         status["missed"] = bool(status["missedSlots"])
         status["approvedPacks"] = self.list_approved()
         status["approvedFailedValidation"] = self.approved_failed_validation()
+        window = status.get("windowDates") or window_dates(now.date(), int(status.get("windowDays") or DEFAULT_WINDOW_DAYS), self.min_date)
+        if "missingDates" not in fields:
+            status["missingDates"] = self.missing_dates(window)
+        status["windowDates"] = list(window)
+        status["needsReviewDates"] = self.needs_review_dates(window)
+        status["needsReviewItems"] = self.needs_review_items(window)
         _write_json(self.status_path, status)
         return status
 
     def refresh_status(self, window_days: int = DEFAULT_WINDOW_DAYS) -> dict[str, Any]:
-        """Read-only evaluation: recompute missing dates and the missed marker without building."""
+        """Read-only evaluation: recompute missing dates, needs-review, and the missed marker without building."""
         window = window_dates(self.now().date(), window_days, self.min_date)
         return self.write_status(windowDates=window, missingDates=self.missing_dates(window), windowDays=window_days)
 
@@ -587,7 +1014,67 @@ class PackBuilder:
         _write_json(self.log_path, {"entries": entries[-LOG_KEEP:]})
 
     # -- approval commands
-    def approve(self, date: str, by: str, *, force: bool = False) -> int:
+    def _record_reviews(self, pack: Path, date: str, by: str, item_ids: Sequence[str], *, verdict: str = "pass") -> list[dict[str, Any]]:
+        recorded: list[dict[str, Any]] = []
+        manifest = _read_json(pack / "manifest.json") or {}
+        items = manifest.get("items") if isinstance(manifest, dict) else []
+        by_id = {str(it.get("id")): it for it in items if isinstance(it, dict)}
+        when = _iso(self.now())
+        for item_id in item_ids:
+            item_id = str(item_id).strip()
+            if not item_id:
+                continue
+            item = by_id.get(item_id)
+            still_rels = [rel for rel in _manifest_media(item or {}) if Path(rel).suffix.lower() in STILL_EXT] if item else []
+            rel = still_rels[0] if still_rels else ""
+            path = pack / rel if rel else None
+            sha = sha256_file(path) if path is not None and path.is_file() else ""
+            rec = {"id": item_id, "by": by, "when": when, "verdict": verdict, "sha256": sha, "media": rel, "date": date}
+            write_item_review(pack, rec)
+            recorded.append(rec)
+        return recorded
+
+    def review_item(self, date: str, item_id: str, by: str, *, verdict: str = "pass") -> int:
+        try:
+            parse_date(date)
+        except ValueError:
+            _say(f"review {date}: BAD_DATE")
+            return EXIT_FAILED
+        by = str(by or "").strip()
+        item_id = str(item_id or "").strip()
+        if not by or not item_id:
+            _say("review requires --item and --by")
+            return EXIT_FAILED
+        if not self.acquire_lock():
+            self.append_log({"action": "review", "date": date, "item": item_id, "by": by, "result": "review_locked"})
+            _say("another run is active; review not written")
+            return EXIT_FAILED
+        try:
+            pack = self.social / date
+            record: dict[str, Any] = {"action": "review", "date": date, "item": item_id, "by": by,
+                                      "verdict": verdict, "when": _iso(self.now())}
+            if not pack.is_dir():
+                record.update(result="review_failed", reasons=["PACK_MISSING"])
+                code = EXIT_FAILED
+            else:
+                manifest = _read_json(pack / "manifest.json") or {}
+                ids = {str(it.get("id")) for it in (manifest.get("items") or []) if isinstance(it, dict)}
+                if item_id not in ids:
+                    record.update(result="review_failed", reasons=[f"ITEM_NOT_FOUND:{item_id}"])
+                    code = EXIT_FAILED
+                else:
+                    written = self._record_reviews(pack, date, by, [item_id], verdict=verdict)
+                    record.update(result="reviewed", review=written[0] if written else None)
+                    code = EXIT_OK
+            self.append_log(record)
+            self.write_status(lastReviewAction=record)
+            _say(f"{date} {item_id}: {record['result']}")
+            return code
+        finally:
+            self.release_lock()
+
+    def approve(self, date: str, by: str, *, force: bool = False,
+                reviewed_items: Sequence[str] | None = None) -> int:
         try:
             parse_date(date)
         except ValueError:
@@ -609,25 +1096,167 @@ class PackBuilder:
                 record.update(result="approve_failed", reasons=["PACK_MISSING"])
                 code = EXIT_FAILED
             else:
-                check = validate_pack(pack, self.probe)
-                if not check["ok"] and not force:
-                    record.update(result="approve_failed", reasons=["PACK_FAILED_VALIDATION", *check["reasons"][:20]])
+                structural = validate_pack(pack, self.probe, check_identity=False)
+                if not structural["ok"] and not force:
+                    record.update(result="approve_failed", reasons=["PACK_FAILED_VALIDATION", *structural["reasons"][:20]])
                     code = EXIT_FAILED
                 elif not (pack / "manifest.json").is_file():
                     record.update(result="approve_failed", reasons=["MANIFEST_MISSING"])
                     code = EXIT_FAILED
                 else:
-                    rec = {"date": date, "by": by, "when": record["when"],
-                           "manifestSha256": sha256_file(pack / "manifest.json")}
-                    _write_json(approval_marker(pack), rec)
-                    record.update(result="approved", **rec)
-                    code = EXIT_OK
+                    reviewed: list[dict[str, Any]] = []
+                    if reviewed_items:
+                        reviewed = self._record_reviews(pack, date, by, reviewed_items, verdict="pass")
+                    ident, flagged = identity_issues(pack)
+                    if ident and not force:
+                        record.update(result="approve_failed",
+                                      reasons=["IDENTITY_REVIEW_REQUIRED", *ident[:20]],
+                                      pendingIdentity=flagged)
+                        code = EXIT_FAILED
+                    else:
+                        rec = {"date": date, "by": by, "when": record["when"],
+                               "manifestSha256": sha256_file(pack / "manifest.json"),
+                               "reviews": list(read_item_reviews(pack).values()),
+                               "clearedIdentityItems": reviewed or flagged}
+                        _write_json(approval_marker(pack), rec)
+                        # Mirror reviews into REVIEWS.json / APPROVED.json together
+                        for item in rec["reviews"]:
+                            if isinstance(item, dict) and item.get("id"):
+                                write_item_review(pack, item)
+                        rec = _read_json(approval_marker(pack)) or rec
+                        record.update(result="approved", **{k: rec.get(k) for k in ("manifestSha256", "reviews", "clearedIdentityItems")})
+                        code = EXIT_OK
             self.append_log(record)
             self.write_status(lastApprovalAction=record)
             _say(f"{date}: {record['result']}")
             return code
         finally:
             self.release_lock()
+
+    def replace_item(self, date: str, item_id: str, source: str | os.PathLike[str], by: str) -> int:
+        """Replace one item's still through staging. Refuses an approved pack until --unapprove."""
+        try:
+            parse_date(date)
+        except ValueError:
+            _say(f"replace-item {date}: BAD_DATE")
+            return EXIT_FAILED
+        by = str(by or "").strip()
+        item_id = str(item_id or "").strip()
+        src = Path(source)
+        if not by or not item_id:
+            _say("replace-item requires --item, --from and --by")
+            return EXIT_FAILED
+        if not self.acquire_lock():
+            self.append_log({"action": "replace_item", "date": date, "item": item_id, "result": "replace_locked"})
+            _say("another run is active; replace not written")
+            return EXIT_FAILED
+        try:
+            pack = self.social / date
+            record: dict[str, Any] = {"action": "replace_item", "date": date, "item": item_id, "by": by,
+                                      "from": str(src), "when": _iso(self.now())}
+            if read_approval(pack):
+                record.update(result="replace_failed", reasons=["PACK_IS_APPROVED (use --unapprove first)"])
+                code = EXIT_FAILED
+            elif not pack.is_dir():
+                record.update(result="replace_failed", reasons=["PACK_MISSING"])
+                code = EXIT_FAILED
+            elif not src.is_file():
+                record.update(result="replace_failed", reasons=[f"SOURCE_MISSING:{src}"])
+                code = EXIT_FAILED
+            else:
+                sidecar = load_kohya_sidecar(src)
+                src_sha = sha256_file(src)
+                lora = str(sidecar.get("lora_sha256") or "").upper()
+                out_sha = str(sidecar.get("output_sha256") or "").lower()
+                if not sidecar:
+                    record.update(result="replace_failed", reasons=["PROVENANCE_SIDECAR_MISSING"])
+                    code = EXIT_FAILED
+                elif not lora or lora not in KOHYA_LORA_SHAS:
+                    record.update(result="replace_failed", reasons=[f"LEGACY_OR_MISMATCHED_LORA_SHA:{lora or 'EMPTY'}"])
+                    code = EXIT_FAILED
+                elif not out_sha or out_sha != src_sha.lower():
+                    record.update(result="replace_failed",
+                                  reasons=[f"OUTPUT_SHA256_MISMATCH:sidecar={out_sha or 'EMPTY'}:file={src_sha}"])
+                    code = EXIT_FAILED
+                else:
+                    manifest = _read_json(pack / "manifest.json") or {}
+                    item = next((it for it in (manifest.get("items") or [])
+                                 if isinstance(it, dict) and str(it.get("id")) == item_id), None)
+                    if item is None:
+                        record.update(result="replace_failed", reasons=[f"ITEM_NOT_FOUND:{item_id}"])
+                        code = EXIT_FAILED
+                    else:
+                        still_rels = [rel for rel in _manifest_media(item) if Path(rel).suffix.lower() in STILL_EXT]
+                        if not still_rels:
+                            record.update(result="replace_failed", reasons=[f"ITEM_HAS_NO_STILL:{item_id}"])
+                            code = EXIT_FAILED
+                        else:
+                            code = self._swap_replaced_still(pack, date, item_id, still_rels, src, sidecar, by, record)
+            self.append_log(record)
+            self.write_status(lastReplaceAction=record)
+            _say(f"{date} {item_id}: {record.get('result')}")
+            return code
+        finally:
+            self.release_lock()
+
+    def _swap_replaced_still(self, pack: Path, date: str, item_id: str, still_rels: Sequence[str],
+                             src: Path, sidecar: Mapping[str, Any], by: str, record: dict[str, Any]) -> int:
+        run_id = self.now().strftime("%Y%m%d-%H%M%S")
+        stage_root = self.social / f"{date}.replace-staging-{run_id}"
+        staged = stage_root / "daily-social" / date
+        backup = self.social / f"{date}-itemprev-{run_id}" / item_id
+        shutil.copytree(pack, staged)
+        backup.mkdir(parents=True, exist_ok=True)
+        old_shas = {rel: sha256_file(pack / rel) for rel in still_rels if (pack / rel).is_file()}
+        # Also update same-sha chapter-named copies (EN-still.png and EN-129-still.png).
+        extra: list[str] = []
+        media_dir = pack / "media"
+        if media_dir.is_dir() and old_shas:
+            wanted = set(old_shas.values())
+            for path in media_dir.iterdir():
+                if path.is_file() and path.suffix.lower() in STILL_EXT:
+                    rel = f"media/{path.name}"
+                    if rel not in old_shas and sha256_file(path) in wanted:
+                        extra.append(rel)
+        for rel in list(still_rels) + extra:
+            live_file = pack / rel
+            if live_file.is_file():
+                shutil.copy2(live_file, backup / live_file.name)
+                for side in live_file.parent.glob(live_file.name + ".*"):
+                    shutil.copy2(side, backup / side.name)
+            dest = staged / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dest)
+            side_src = sidecar.get("path")
+            if side_src:
+                side_dest = dest.with_name(dest.name + ".v2provenance.json")
+                if Path(side_src).suffix == ".json":
+                    # Keep Research's filename style when it is already a v2provenance sidecar
+                    if str(side_src).endswith(".v2provenance.json"):
+                        shutil.copy2(side_src, dest.with_name(dest.name + ".v2provenance.json"))
+                    else:
+                        shutil.copy2(side_src, dest.with_name(dest.name + Path(side_src).name[len(src.name):] if Path(side_src).name.startswith(src.name) else dest.name + ".v2provenance.json"))
+        check = validate_pack(staged, self.probe)
+        record.update(backupDir=str(backup), stagingDir=str(stage_root), newSha256=sha256_file(src),
+                      loraSha256=sidecar.get("lora_sha256"), by=by)
+        if not check["ok"] and not check.get("identityOnly"):
+            shutil.rmtree(stage_root, ignore_errors=True)
+            record.update(result="replace_failed", reasons=["VALIDATION_FAILED", *check["reasons"][:20]])
+            return EXIT_FAILED
+        prev = self.social / f"{date}-prev-{run_id}"
+        try:
+            os.replace(pack, prev)
+            os.replace(staged, pack)
+        except OSError as exc:
+            if prev.exists() and not pack.exists():
+                os.replace(prev, pack)
+            record.update(result="replace_failed", reasons=[f"SWAP_FAILED:{exc}"])
+            return EXIT_FAILED
+        rewrite_sidecar_paths(pack, from_roots=[staged])
+        shutil.rmtree(stage_root, ignore_errors=True)
+        record.update(result="replaced", previousPack=str(prev),
+                      identityOnly=bool(check.get("identityOnly")), reasons=check["reasons"][:20])
+        return EXIT_OK
 
     def unapprove(self, date: str) -> int:
         try:
@@ -690,21 +1319,26 @@ class PackBuilder:
         return sorted(folders, key=lambda p: (p.name, self._mtime(p)), reverse=True)
 
     def _approved_prev_sha_matches(self, pack: Path) -> bool:
+        """An approved -prev- may be restored only if the approval SHA matches AND the pack still validates."""
         approval = read_approval(pack)
         if not approval or approval.get("invalid"):
             return False
         manifest = pack / "manifest.json"
         if not manifest.is_file():
             return False
-        return sha256_file(manifest).lower() == str(approval.get("manifestSha256") or "").lower()
+        if sha256_file(manifest).lower() != str(approval.get("manifestSha256") or "").lower():
+            return False
+        return bool(validate_pack(pack, self.probe)["ok"])
 
     def _restore_to_live(self, date: str, live: Path, src: Path, result: str, *, staging: bool = False) -> dict[str, Any]:
+        old_pack = src / "daily-social" / date if staging else src
         try:
             if staging:
-                os.replace(src / "daily-social" / date, live)
+                os.replace(old_pack, live)
                 shutil.rmtree(src, ignore_errors=True)
             else:
                 os.replace(src, live)
+            rewrite_sidecar_paths(live, from_roots=[old_pack])
             return {"date": date, "result": result, "from": src.name}
         except OSError as exc:
             return {"date": date, "result": "restore_failed", "from": src.name, "error": str(exc)}
@@ -799,6 +1433,11 @@ class PackBuilder:
             if check["ok"]:
                 result.update(result="skipped_passing", reasons=[])
                 return result
+            if check.get("identityOnly") or identity_only_reasons(check["reasons"]):
+                # A rebuild cannot supply a missing human review. Leave the live pack in place.
+                result.update(result="needs_review", reasons=check["reasons"][:60],
+                              identityItems=identity_issues(target)[1])
+                return result
             result["existingFailed"] = check["reasons"][:20]
         if budget.get("exhausted"):
             result.update(result="not_attempted", reasons=["GPU_BUSY_BUDGET_EXHAUSTED"])
@@ -857,6 +1496,7 @@ class PackBuilder:
                 os.replace(prev, target)
             result.update(result="failed", reasons=[f"SWAP_FAILED:{exc}"])
             return result
+        rewrite_sidecar_paths(target, from_roots=[staged])
         shutil.rmtree(stage_root, ignore_errors=True)
         result.update(result="built", swapped=True, previousPack=str(prev) if prev else None, stagingDir=None, reasons=[])
         return result
@@ -909,6 +1549,8 @@ class PackBuilder:
                 code, reason = EXIT_GPU_BUSY, "GPU_BUSY"
             elif outcomes & {"partial", "failed"}:
                 code, reason = EXIT_FAILED, "PARTIAL_OR_FAILED"
+            elif "needs_review" in outcomes:
+                code, reason = EXIT_FAILED, "NEEDS_REVIEW"
             elif outcomes & {"refused_past", "refused_bad_date"}:
                 code, reason = EXIT_REFUSED, "REFUSED"
             else:
@@ -944,30 +1586,45 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--force", action="store_true", help="allow today/past dates, rebuild a passing or approved pack (old one kept as -prev-), or approve a pack that fails validation")
     ap.add_argument("--status", action="store_true", help="refresh the status file (missing dates, missed marker, approvals) and exit")
     ap.add_argument("--approve", metavar="DATE", help="write APPROVED.json for an existing pack (requires --by)")
+    ap.add_argument("--reviewed-items", default=None, help="comma-separated item ids to record as pass reviews with --approve")
+    ap.add_argument("--review", metavar="DATE", help="record a per-item identity review (requires --item and --by)")
+    ap.add_argument("--item", default=None, help="item id for --review or --replace-item")
+    ap.add_argument("--verdict", default="pass", help="review verdict (default: pass)")
+    ap.add_argument("--replace-item", metavar="DATE", help="replace one still from --from (requires --item and --by)")
+    ap.add_argument("--from", dest="from_path", default=None, help="source still for --replace-item")
     ap.add_argument("--unapprove", metavar="DATE", help="remove APPROVED.json for a date")
-    ap.add_argument("--by", default=None, help="name recorded with --approve")
+    ap.add_argument("--by", default=None, help="name recorded with --approve, --review or --replace-item")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--min-date", default=DEFAULT_MIN_DATE, help="first date --next may consider (default: first bank day)")
     ap.add_argument("--root", default=None)
     ap.add_argument("--gpu-retry-minutes", type=float, default=GPU_RETRY_INTERVAL_SECONDS / 60)
     ap.add_argument("--gpu-retry-max-hours", type=float, default=GPU_RETRY_MAX_SECONDS / 3600)
     args = ap.parse_args(argv)
-    if args.approve and args.unapprove:
-        ap.error("use only one of --approve / --unapprove")
+    if sum(bool(x) for x in (args.approve, args.unapprove, args.review, args.replace_item)) > 1:
+        ap.error("use only one of --approve / --unapprove / --review / --replace-item")
     if args.approve and not (args.by or "").strip():
         ap.error("--approve requires --by")
+    if args.review and (not (args.by or "").strip() or not (args.item or "").strip()):
+        ap.error("--review requires --item and --by")
+    if args.replace_item and (not (args.by or "").strip() or not (args.item or "").strip() or not args.from_path):
+        ap.error("--replace-item requires --item, --from and --by")
     builder = PackBuilder(args.root, min_date=args.min_date or None, gpu_retry_interval=args.gpu_retry_minutes * 60,
                           gpu_retry_max=args.gpu_retry_max_hours * 3600)
     if args.status:
         status = builder.refresh_status(args.next_n or DEFAULT_WINDOW_DAYS)
         _say(json.dumps(status, indent=2))
         return EXIT_OK
+    if args.review:
+        return builder.review_item(args.review, args.item, args.by, verdict=args.verdict)
+    if args.replace_item:
+        return builder.replace_item(args.replace_item, args.item, args.from_path, args.by)
     if args.approve:
-        return builder.approve(args.approve, args.by, force=args.force)
+        items = [p.strip() for p in str(args.reviewed_items or "").split(",") if p.strip()]
+        return builder.approve(args.approve, args.by, force=args.force, reviewed_items=items or None)
     if args.unapprove:
         return builder.unapprove(args.unapprove)
     if not args.date and args.next_n <= 0:
-        ap.error("give --date D (repeatable) or --next N, or --approve / --unapprove / --status")
+        ap.error("give --date D (repeatable) or --next N, or --approve / --review / --replace-item / --unapprove / --status")
     return builder.run(dates=args.date, next_n=args.next_n, force=args.force, dry_run=args.dry_run)
 
 

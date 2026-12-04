@@ -30,8 +30,12 @@ class Clock:
         self.t += dt.timedelta(seconds=seconds)
 
 
+SKIP_NOTE = "IDENTITY_CHECK_SKIPPED:NOT_GOVERNED_DEPICTION"
+REJECT_NOTE = "IDENTITY_REVIEW_NOTE:EN:decision=REJECT_REVIEW:because=test"
+
+
 def write_pack(pack: Path, date: str, *, commit="c0ffee", lora=KOHYA, held=0, clip_seconds=5.0, drop_prov=False,
-               drop_media=False, tag="v1") -> dict:
+               drop_media=False, tag="v1", identity_review_note=SKIP_NOTE) -> dict:
     media = pack / "media"
     media.mkdir(parents=True, exist_ok=True)
     still = media / "EN-still-src.png"
@@ -47,8 +51,10 @@ def write_pack(pack: Path, date: str, *, commit="c0ffee", lora=KOHYA, held=0, cl
     if drop_media:
         clip.unlink()
     items = [
-        {"id": "a", "status": "ready", "hold_reason": "", "media": ["media/EN-still.png", "media/clip.mp4"]},
-        {"id": "b", "status": "held" if held else "ready", "hold_reason": "GPU_X" if held else "", "media": ["media/EN-still-src.png"]},
+        {"id": "a", "status": "ready", "hold_reason": "", "media": ["media/EN-still.png", "media/clip.mp4"],
+         "identity_review_note": identity_review_note},
+        {"id": "b", "status": "held" if held else "ready", "hold_reason": "GPU_X" if held else "",
+         "media": ["media/EN-still-src.png"], "identity_review_note": identity_review_note},
     ]
     manifest = {"status": "ready" if not held else "partial", "sourceCommit": commit,
                 "summary": {"expected": 2, "ready": 2 - held, "held": held, "awaiting_approval": 0, "awaiting_david_post": 0},
@@ -765,3 +771,273 @@ def test_task_wrapper_is_crlf_and_imports_committed_main(tmp_path):
     assert done.returncode == 0, done.stderr
     st = json.loads((tmp_path / "grok-jobs" / "daily_pack_build_status.json").read_text())
     assert st["windowDays"] == 5 and "2026-12-11" in st.get("windowDates", st.get("windowDates", []))
+
+
+def write_source_still(path: Path, payload: bytes, *, lora=KOHYA):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(payload)
+    sha = hashlib.sha256(payload).hexdigest()
+    (path.parent / (path.name + ".v2provenance.json")).write_text(json.dumps({
+        "lora_sha256": lora, "output_sha256": sha, "execution_status": "success",
+        "output_path": str(path),
+    }))
+    return sha
+
+
+def test_next_skips_valid_unapproved_packs(env):
+    """A live pack that validates is skipped by --next even when Social has not approved it."""
+    root, _, make = env
+    write_pack(root / "daily-social" / "2026-12-08", "2026-12-08")
+    assert not (root / "daily-social" / "2026-12-08" / "APPROVED.json").exists()
+    b, runner = make()
+    assert b.run(dates=["2026-12-08"]) == 0
+    assert runner.calls == []
+    assert log(root)[-1]["results"][0]["result"] == "skipped_passing"
+
+
+def test_recover_approved_prev_with_deleted_clip_is_not_restored(env):
+    """Approval SHA match is not enough: a prev that fails validate_pack must not be restored."""
+    root, _, make = env
+    prev = root / "daily-social" / "2026-12-08-prev-20261203-010000"
+    write_pack(prev, "2026-12-08", tag="approved-old")
+    approve_pack(prev, by="Ada")
+    (prev / "media" / "clip.mp4").unlink()
+    assert json.loads((prev / "APPROVED.json").read_text())["manifestSha256"] == hashlib.sha256((prev / "manifest.json").read_bytes()).hexdigest()
+    stage = root / "daily-social" / "2026-12-08.staging-20261203-020000"
+    write_pack(stage / "daily-social" / "2026-12-08", "2026-12-08", tag="new")
+    b, runner = make()
+    assert b.run(dates=["2026-12-08"]) == 0
+    live = root / "daily-social" / "2026-12-08"
+    assert (live / "media" / "EN-still-src.png").read_bytes().startswith(b"png-new")
+    assert prev.is_dir() and (prev / "APPROVED.json").is_file()
+    assert not stage.exists()
+    assert runner.calls == []
+    assert log(root)[-1]["recoveries"][0]["result"] == "restored_from_staging"
+
+
+def test_recover_broken_approved_prev_alone_is_no_valid_candidate(env):
+    root, _, make = env
+    prev = root / "daily-social" / "2026-12-08-prev-20261203-010000"
+    write_pack(prev, "2026-12-08", tag="approved-old")
+    approve_pack(prev, by="Ada")
+    (prev / "media" / "clip.mp4").unlink()
+    b, runner = make()
+    assert b.run(dates=["2026-12-08"]) == 1
+    # The broken approved prev is not restored; a later build of the missing date may still succeed.
+    assert prev.is_dir() and (prev / "APPROVED.json").is_file()
+    assert (prev / "media" / "EN-still-src.png").read_bytes().startswith(b"png-approved-old")
+    assert len(runner.calls) == 1
+    rec = log(root)[-1]
+    assert rec["recoveries"][0]["result"] == "RECOVERY_NO_VALID_CANDIDATE"
+    assert rec["reason"] == "RECOVERY_NO_VALID_CANDIDATE"
+    assert rec["exit"] == 1
+
+
+def test_identity_reject_review_is_needs_review_and_is_not_rebuilt(env):
+    root, _, make = env
+    live = root / "daily-social" / "2026-12-08"
+    write_pack(live, "2026-12-08", identity_review_note=REJECT_NOTE)
+    b, runner = make()
+    assert b.run(dates=["2026-12-08"]) == 1
+    assert runner.calls == []
+    rec = log(root)[-1]
+    assert rec["results"][0]["result"] == "needs_review"
+    assert rec["reason"] == "NEEDS_REVIEW"
+    assert rec["exit"] == 1
+    assert any("IDENTITY_REJECT_REVIEW" in r for r in rec["results"][0]["reasons"])
+    st = status(root)
+    assert "2026-12-08" in st["needsReviewDates"]
+    assert "2026-12-08" not in st["missingDates"]
+    assert (live / "media" / "EN-still.png").is_file()
+
+
+def test_identity_missing_and_malformed_need_review(env):
+    root, _, make = env
+    missing = root / "daily-social" / "2026-12-08"
+    write_pack(missing, "2026-12-08", identity_review_note="")
+    check = dpb.validate_pack(missing, lambda p: 5.0)
+    assert not check["ok"] and check["identityOnly"]
+    assert any("IDENTITY_MISSING" in r for r in check["reasons"])
+    malformed = root / "daily-social" / "2026-12-09"
+    write_pack(malformed, "2026-12-09", identity_review_note="IDENTITY_REVIEW_NOTE:EN:because=no-decision")
+    check = dpb.validate_pack(malformed, lambda p: 5.0)
+    assert not check["ok"] and check["identityOnly"]
+    assert any("IDENTITY_MALFORMED" in r for r in check["reasons"])
+    b, runner = make()
+    assert b.run(next_n=3) == 1  # 12/8 and 12/9 need review; 12/7 is built
+    assert "2026-12-08" not in [c[0] for c in runner.calls]
+    assert "2026-12-09" not in [c[0] for c in runner.calls]
+    assert "2026-12-07" in [c[0] for c in runner.calls]
+
+
+def test_clip_only_reject_note_is_not_flagged(env):
+    root, _, make = env
+    pack = root / "daily-social" / "2026-12-08"
+    write_pack(pack, "2026-12-08")
+    manifest = json.loads((pack / "manifest.json").read_text())
+    manifest["items"].append({
+        "id": "EN-tiktok", "status": "ready", "hold_reason": "",
+        "media": ["media/clip.mp4"], "identity_review_note": REJECT_NOTE,
+    })
+    manifest["summary"]["expected"] = 3
+    manifest["summary"]["ready"] = 3
+    (pack / "manifest.json").write_text(json.dumps(manifest))
+    check = dpb.validate_pack(pack, lambda p: 5.0)
+    assert check["ok"] and not check["reasons"]
+
+
+def test_review_clears_identity_only_while_sha_matches(env, monkeypatch):
+    root, _, make = env
+    live = root / "daily-social" / "2026-12-08"
+    write_pack(live, "2026-12-08", identity_review_note=REJECT_NOTE)
+    b, _ = make()
+    assert b.approve("2026-12-08", "Social") == 1  # still needs reviews
+    assert not (live / "APPROVED.json").exists()
+    assert b.review_item("2026-12-08", "a", "Social", verdict="pass") == 0
+    assert b.review_item("2026-12-08", "b", "Social", verdict="pass") == 0
+    reviews = json.loads((live / "REVIEWS.json").read_text())
+    sha_a = hashlib.sha256((live / "media" / "EN-still.png").read_bytes()).hexdigest()
+    assert reviews["items"]["a"]["sha256"] == sha_a
+    assert reviews["items"]["a"]["by"] == "Social" and reviews["items"]["a"]["verdict"] == "pass"
+    check = dpb.validate_pack(live, lambda p: 5.0)
+    assert check["ok"]
+    # a later replace of the still invalidates the review
+    (live / "media" / "EN-still.png").write_bytes(b"png-replaced-bytes")
+    (live / "media" / "EN-still-src.png").write_bytes(b"png-replaced-bytes")
+    sha = hashlib.sha256(b"png-replaced-bytes").hexdigest()
+    (live / "media" / "EN-still-src.png.v2provenance.json").write_text(json.dumps({
+        "lora_sha256": KOHYA, "output_sha256": sha, "execution_status": "success"}))
+    check = dpb.validate_pack(live, lambda p: 5.0)
+    assert not check["ok"] and check["identityOnly"]
+    # re-review + one-step approve
+    monkeypatch.setattr(dpb, "default_probe_duration", lambda p: 5.0)
+    assert dpb.main(["--root", str(root), "--approve", "2026-12-08", "--by", "Social",
+                     "--reviewed-items", "a,b"]) == 0
+    assert (live / "APPROVED.json").is_file()
+    rec = json.loads((live / "APPROVED.json").read_text())
+    assert rec["by"] == "Social"
+    ids = {r["id"] for r in rec["reviews"]}
+    assert ids >= {"a", "b"}
+    assert dpb.validate_pack(live, lambda p: 5.0)["ok"]
+
+
+def test_review_cli_roundtrip(env, monkeypatch):
+    root, _, make = env
+    live = root / "daily-social" / "2026-12-08"
+    write_pack(live, "2026-12-08", identity_review_note=REJECT_NOTE)
+    make()
+    monkeypatch.setattr(dpb, "default_probe_duration", lambda p: 5.0)
+    assert dpb.main(["--root", str(root), "--review", "2026-12-08", "--item", "a", "--by", "Social", "--verdict", "pass"]) == 0
+    rec = json.loads((live / "REVIEWS.json").read_text())["items"]["a"]
+    assert rec["by"] == "Social" and rec["sha256"]
+
+
+def test_replace_item_success_and_refusals(env):
+    root, _, make = env
+    live = root / "daily-social" / "2026-12-08"
+    write_pack(live, "2026-12-08")
+    b, _ = make()
+    src = root / "incoming" / "EN-still.png"
+    new_bytes = b"png-replacement-still"
+    write_source_still(src, new_bytes)
+    assert b.replace_item("2026-12-08", "a", src, "Research") == 0
+    assert (live / "media" / "EN-still.png").read_bytes() == new_bytes
+    # shared same-sha copy is updated too
+    assert (live / "media" / "EN-still-src.png").read_bytes() == new_bytes
+    assert (live / "media" / "EN-still.png.v2provenance.json").is_file()
+    prevs = [p for p in (root / "daily-social").iterdir() if p.name.startswith("2026-12-08-prev-")]
+    assert prevs
+    backups = [p for p in (root / "daily-social").iterdir() if "itemprev" in p.name]
+    assert backups
+    # approved pack is refused
+    assert b.approve("2026-12-08", "Social") == 0
+    src2 = root / "incoming" / "EN-still-2.png"
+    write_source_still(src2, b"png-second-replacement")
+    assert b.replace_item("2026-12-08", "a", src2, "Research") == 1
+    assert "PACK_IS_APPROVED" in " ".join(log(root)[-1]["reasons"])
+    assert (live / "media" / "EN-still.png").read_bytes() == new_bytes
+    assert b.unapprove("2026-12-08") == 0
+    # missing sidecar
+    bare = root / "incoming" / "bare.png"
+    bare.write_bytes(b"png-no-sidecar")
+    assert b.replace_item("2026-12-08", "a", bare, "Research") == 1
+    assert "PROVENANCE_SIDECAR_MISSING" in " ".join(log(root)[-1]["reasons"])
+    # legacy / mismatched lora
+    bad_lora = root / "incoming" / "legacy.png"
+    write_source_still(bad_lora, b"png-legacy-lora", lora="DEADBEEF" * 8)
+    assert b.replace_item("2026-12-08", "a", bad_lora, "Research") == 1
+    assert "LEGACY_OR_MISMATCHED_LORA_SHA" in " ".join(log(root)[-1]["reasons"])
+    # output sha mismatch
+    mismatch = root / "incoming" / "mismatch.png"
+    write_source_still(mismatch, b"png-claimed")
+    (mismatch.parent / (mismatch.name + ".v2provenance.json")).write_text(json.dumps({
+        "lora_sha256": KOHYA, "output_sha256": "00" * 32, "execution_status": "success"}))
+    assert b.replace_item("2026-12-08", "a", mismatch, "Research") == 1
+    assert "OUTPUT_SHA256_MISMATCH" in " ".join(log(root)[-1]["reasons"])
+
+
+def test_replace_item_invalidates_prior_review(env):
+    root, _, make = env
+    live = root / "daily-social" / "2026-12-08"
+    write_pack(live, "2026-12-08", identity_review_note=REJECT_NOTE)
+    b, _ = make()
+    assert b.review_item("2026-12-08", "a", "Social") == 0
+    assert b.review_item("2026-12-08", "b", "Social") == 0
+    assert dpb.validate_pack(live, lambda p: 5.0)["ok"]
+    src = root / "incoming" / "EN-still.png"
+    write_source_still(src, b"png-after-review")
+    assert b.replace_item("2026-12-08", "a", src, "Research") == 0
+    check = dpb.validate_pack(live, lambda p: 5.0)
+    assert not check["ok"] and check["identityOnly"]
+
+
+def test_swap_rewrites_sidecar_path_fields_not_shas(env):
+    root, _, make = env
+
+    class PathRunner(Runner):
+        def __call__(self, date, stage_root, source_commit):
+            code, text = super().__call__(date, stage_root, source_commit)
+            pack = stage_root / "daily-social" / date
+            still = pack / "media" / "EN-still-src.png"
+            sha = hashlib.sha256(still.read_bytes()).hexdigest()
+            side = pack / "media" / "EN-still-src.png.v2provenance.json"
+            side.write_text(json.dumps({
+                "lora_sha256": KOHYA,
+                "output_sha256": sha,
+                "IMAGE_PATH": str(still),
+                "output_path": str(still),
+                "output_identity": str(still),
+                "execution_status": "success",
+            }))
+            return code, text
+
+    b, runner = make(PathRunner())
+    assert b.run(dates=["2026-12-08"]) == 0
+    live = root / "daily-social" / "2026-12-08"
+    side = json.loads((live / "media" / "EN-still-src.png.v2provenance.json").read_text())
+    live_still = str((live / "media" / "EN-still-src.png").resolve())
+    assert side["IMAGE_PATH"] == live_still
+    assert side["output_path"] == live_still
+    assert side["output_identity"] == live_still
+    assert ".staging-" not in side["IMAGE_PATH"]
+    assert side["output_sha256"] == hashlib.sha256((live / "media" / "EN-still-src.png").read_bytes()).hexdigest()
+    assert side["lora_sha256"] == KOHYA
+
+
+def test_rewrite_sidecar_paths_repairs_existing_pack_in_place(env):
+    root, _, make = env
+    live = root / "daily-social" / "2026-12-08"
+    write_pack(live, "2026-12-08")
+    still = live / "media" / "EN-still-src.png"
+    sha = hashlib.sha256(still.read_bytes()).hexdigest()
+    stale = r"C:\Users\David\Documents\Automation tool\daily-social\2026-12-08.staging-20261203-215331\daily-social\2026-12-08\media\EN-still-src.png"
+    side = live / "media" / "EN-still-src.png.v2provenance.json"
+    side.write_text(json.dumps({
+        "lora_sha256": KOHYA, "output_sha256": sha, "IMAGE_PATH": stale,
+        "output_path": stale, "output_identity": stale,
+    }))
+    assert dpb.rewrite_sidecar_paths(live) == 1
+    rec = json.loads(side.read_text())
+    assert rec["IMAGE_PATH"].endswith("EN-still-src.png")
+    assert "staging-" not in rec["IMAGE_PATH"]
+    assert rec["output_sha256"] == sha and rec["lora_sha256"] == KOHYA
