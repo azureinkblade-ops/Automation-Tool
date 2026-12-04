@@ -32,3 +32,14 @@ def test_pending_or_blocked_inner_still_holds_its_own_path(tmp_path):
     _enq(tmp_path, [("EN", 141, "inner_disciple", "2026-12-07"), ("EN", 141, "path_initiate", "2026-12-18")])
     _set(tmp_path, "EN", 141, "inner_disciple", "blocked")
     assert automation_db.claim_next_release_job(tmp_path, "w") is None
+
+
+import pytest as _pytest_clock
+
+
+@_pytest_clock.fixture(autouse=True)
+def _claim_clock_after_all_fixture_dates(monkeypatch):
+    """claim_next_release_job now also requires scheduled_for <= today; these tests use future-dated fixtures, so pin the DB clock
+    (utc_now_text) after them.  Intentional test change for the scheduled_for claim guard; test_release_claim_scheduled_for.py covers the guard."""
+    import automation_db
+    monkeypatch.setattr(automation_db, "utc_now_text", lambda: "2099-01-01 00:00:00")

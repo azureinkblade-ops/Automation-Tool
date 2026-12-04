@@ -45,3 +45,14 @@ def test_start_reports_nothing_claimable_not_all_complete(monkeypatch):
     out = app.start_release_automation(1)
     assert out["started"] is False and out["nothingClaimable"] is True and out["alreadyComplete"] is False
     assert "Nothing claimable" in out["message"] and "complete" not in out["message"].lower().replace("not complete", "")
+
+
+import pytest as _pytest_clock
+
+
+@_pytest_clock.fixture(autouse=True)
+def _claim_clock_after_all_fixture_dates(monkeypatch):
+    """claim_next_release_job now also requires scheduled_for <= today; these tests use future-dated fixtures, so pin the DB clock
+    (utc_now_text) after them.  Intentional test change for the scheduled_for claim guard; test_release_claim_scheduled_for.py covers the guard."""
+    import automation_db
+    monkeypatch.setattr(automation_db, "utc_now_text", lambda: "2099-01-01 00:00:00")

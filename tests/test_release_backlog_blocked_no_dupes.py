@@ -52,3 +52,14 @@ def test_worker_start_does_not_run_backlog_build(monkeypatch):
     monkeypatch.setattr(app, "release_automation_status", lambda *a, **k: {"counts": {}})
     out = app.start_release_automation(1)
     assert calls == [] and out["ok"] is False and out["backlog"]["skipped"] is True
+
+
+import pytest as _pytest_clock
+
+
+@_pytest_clock.fixture(autouse=True)
+def _claim_clock_after_all_fixture_dates(monkeypatch):
+    """claim_next_release_job now also requires scheduled_for <= today; these tests use future-dated fixtures, so pin the DB clock
+    (utc_now_text) after them.  Intentional test change for the scheduled_for claim guard; test_release_claim_scheduled_for.py covers the guard."""
+    import automation_db
+    monkeypatch.setattr(automation_db, "utc_now_text", lambda: "2099-01-01 00:00:00")

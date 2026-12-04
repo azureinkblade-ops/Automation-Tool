@@ -138,3 +138,14 @@ def test_stage_files_carry_no_tier_specific_text(tmp_path):
     inner = app.patreon_stage_text_file(tmp_path, "inner_disciple").read_text(encoding="utf-8")
     path = app.patreon_stage_text_file(tmp_path, "path_initiate").read_text(encoding="utf-8")
     assert inner == path == "Same chapter body\n"
+
+
+import pytest as _pytest_clock
+
+
+@_pytest_clock.fixture(autouse=True)
+def _claim_clock_after_all_fixture_dates(monkeypatch):
+    """claim_next_release_job now also requires scheduled_for <= today; these tests use future-dated fixtures, so pin the DB clock
+    (utc_now_text) after them.  Intentional test change for the scheduled_for claim guard; test_release_claim_scheduled_for.py covers the guard."""
+    import automation_db
+    monkeypatch.setattr(automation_db, "utc_now_text", lambda: "2099-01-01 00:00:00")

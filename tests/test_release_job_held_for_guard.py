@@ -56,3 +56,14 @@ def test_empty_payload_does_not_crash_claim(tmp_path):
     conn = sqlite3.connect(str(tmp_path / "automation_state.db"))
     conn.execute("update release_automation_jobs set payload_json=''"); conn.commit(); conn.close()
     assert automation_db.claim_next_release_job(tmp_path, "w1")["abbr"] == "SF"
+
+
+import pytest as _pytest_clock
+
+
+@_pytest_clock.fixture(autouse=True)
+def _claim_clock_after_all_fixture_dates(monkeypatch):
+    """claim_next_release_job now also requires scheduled_for <= today; these tests use future-dated fixtures, so pin the DB clock
+    (utc_now_text) after them.  Intentional test change for the scheduled_for claim guard; test_release_claim_scheduled_for.py covers the guard."""
+    import automation_db
+    monkeypatch.setattr(automation_db, "utc_now_text", lambda: "2099-01-01 00:00:00")
