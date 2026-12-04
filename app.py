@@ -20297,7 +20297,13 @@ def _patreon_readback_gate(row: dict[str, Any], stage: str, abbr: str, chapter: 
             splitter_words = patreon_readback_gate.splitter_chapter_words(full_text, int(chapter))
         except Exception as exc:
             splitter_error = str(exc)[:200]
-    verdict = patreon_readback_gate.evaluate_readback(row, stage, record, splitter_words, splitter_error)
+    footer = 0
+    try:
+        post_text = (SOCIAL_OUTPUT_DIR / f"release-{abbr.lower()}-{int(chapter)}" / f"patreon-{str(stage).replace('_', '-')}.txt").read_text(encoding="utf-8")
+        footer = patreon_readback_gate.footer_words(post_text)
+    except Exception:
+        footer = 0
+    verdict = patreon_readback_gate.evaluate_readback(row, stage, record, splitter_words, splitter_error, footer=footer)
     if not verdict["ok"]:
         raise RuntimeError("Patreon post-save read-back failed: " + "; ".join(verdict["reasons"]))
     return verdict

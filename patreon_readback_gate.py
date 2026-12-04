@@ -46,8 +46,21 @@ def valid_count(record: Any) -> Optional[int]:
     return w if isinstance(w, int) and not isinstance(w, bool) and w > 0 else None
 
 
+FOOTER_START = re.compile(r"If you enjoyed.{0,400}?a quick rating, favorite, or comment on Royal Road", re.S)
+
+
+def footer_words(post_text: str) -> int:
+    """Words (same \\w+ counting as the helper) of the standard Patreon outro the release pack appends after the chapter text
+    (\"If you enjoyed ... Royal Road helps ...\" through the author's note and links).  The saved chapter count never includes it, so
+    the read-back body is compared against saved + this footer.  0 when the text has no such outro."""
+    m = None
+    for m in FOOTER_START.finditer(post_text or ""):
+        pass
+    return words(post_text[m.start():]) if m else 0
+
+
 def evaluate_readback(row: Dict[str, Any], stage: str, count_record: Optional[Dict[str, Any]], splitter_words: Optional[int] = None,
-                      splitter_error: str = "") -> Dict[str, Any]:
+                      splitter_error: str = "", footer: int = 0) -> Dict[str, Any]:
     reasons: List[str] = []
     diagnostics: List[str] = []
     submit = row.get("submitResult") if isinstance(row.get("submitResult"), dict) else {}
@@ -78,6 +91,7 @@ def evaluate_readback(row: Dict[str, Any], stage: str, count_record: Optional[Di
         reasons.append("no saved word count for this chapter (chapter_word_counts.json) - failing closed")
     else:
         lo, hi = body_bounds(saved_count)
+        lo, hi = lo + max(0, int(footer or 0)), hi + max(0, int(footer or 0))
         if not isinstance(bw, int) or isinstance(bw, bool):
             reasons.append("read-back has no bodyWords")
         elif not (lo <= bw <= hi):
@@ -89,4 +103,4 @@ def evaluate_readback(row: Dict[str, Any], stage: str, count_record: Optional[Di
             diagnostics.append(f"chapter_split_v2 counts {splitter_words} words but the saved count is {saved_count} - splitter or saved count is wrong, check before trusting either")
     return {"ok": not reasons, "reasons": reasons, "diagnostics": diagnostics, "savedChapterWords": saved_count,
             "savedBodyWords": bw if isinstance(bw, int) and not isinstance(bw, bool) else None,
-            "splitterWords": splitter_words, "accepted": [lo, hi] if lo is not None else None, "stage": stage}
+            "splitterWords": splitter_words, "accepted": [lo, hi] if lo is not None else None, "stage": stage, "footerWords": max(0, int(footer or 0))}
