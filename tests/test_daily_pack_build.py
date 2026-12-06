@@ -774,6 +774,10 @@ def test_task_wrapper_is_crlf_and_imports_committed_main(tmp_path):
     shutil.copy(mv.__file__, tools / "media_validity.py")
     shutil.copy(pres.__file__, tools / "i2v_presentation_adapter.py")
     shutil.copy(vfp.__file__, tools / "video_frame_probe.py")
+    import tools.pack_posted as pp
+    import tools.rejected_clip_shas as rcs
+    shutil.copy(pp.__file__, tools / "pack_posted.py")
+    shutil.copy(rcs.__file__, tools / "rejected_clip_shas.py")
     tools.joinpath("__init__.py").write_text("", encoding="utf-8")
     (tmp_path / "daily-social").mkdir()
     (tmp_path / "grok-jobs").mkdir(exist_ok=True)

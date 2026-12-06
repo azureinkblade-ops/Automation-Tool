@@ -13,10 +13,18 @@ using the pack TikTok still and the pack manifest's structured depiction
 cannot be served again. The new idempotency key also includes the resolved
 profile and the SHA256 of the final positive/negative prompts.
 
-After a successful --run, attach the new mp4 with:
-  .\.venv-gpu\Scripts\python.exe -m tools.daily_pack_build --replace-item <DATE> --item <NOVEL>-tiktok --from "<NEW_CLIP_MP4>" --by Research
-replace-item refuses an approved pack until --unapprove. A fresh SHA-bound
-review is required before posting; the new file has a new SHA.
+After a successful --run the tool writes, in the work folder
+  <OUT>\<DATE>-<NOVEL>\<DATE>-<NOVEL>-tiktok.mp4   and   ...-tiktok.mp4.clip.json
+(the sidecar holds structured intent, prompt_profile, asset_sha256, backend, workflow_id) and
+prints the exact attach command. Attach it with (this works on an APPROVED pack, no --unapprove):
+  .\.venv-gpu\Scripts\python.exe -m tools.daily_pack_build --replace-item <DATE> --item <NOVEL>-tiktok --from "<OUT>\<DATE>-<NOVEL>\<DATE>-<NOVEL>-tiktok.mp4" --by Research
+It refuses unless the mp4 is >= the minimum clip length, 1080x1920 (or the pack's clip spec), its SHA is not in
+tools/rejected_clip_shas.py, and the sidecar's structured intent / profile / sha match the pack item.
+It backs up the old item (backups\pack-clip-replace\<DATE>-<ITEM>-<run>-clipreplace\RESTORE.ps1), swaps the file,
+updates the manifest entry, marks ONLY that item NEEDS_REVIEW and re-seals APPROVED.json for the new manifest.
+validate_pack then reports that item in needsReviewItems / itemStatus until Social reviews it (SHA-bound):
+  .\.venv-gpu\Scripts\python.exe -m tools.daily_pack_build --review <DATE> --item <NOVEL>-tiktok --by Social
+Social keeps holding that clip until the review passes. The reel builder refuses a NEEDS_REVIEW or rejected-SHA clip.
 
 From the Automation Tool root, using the GPU venv:
   cd "C:\Users\David\Documents\Automation tool"

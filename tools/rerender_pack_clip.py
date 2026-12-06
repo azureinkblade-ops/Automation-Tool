@@ -2,9 +2,11 @@
 
 Reads the pack still and the pack manifest's structured depiction / intent.
 Writes the new clip under output/chapter-video/rerender-social-review-2026-12-06/.
-Does not touch daily-social media or APPROVED.json. Research must later attach
-a successful clip with daily_pack_build --replace-item and a fresh SHA-bound
-review before posting.
+Does not touch daily-social media or APPROVED.json. A successful run also writes
+<out>/<date>-<novel>/<date>-<novel>-tiktok.mp4 with a <mp4>.clip.json sidecar
+(structured intent, prompt_profile, asset_sha256, backend, workflow_id). Research then
+attaches it with daily_pack_build --replace-item (works on an approved pack, marks only
+that item NEEDS_REVIEW), and Social gives it a fresh SHA-bound review before posting.
 
 --dry-run never starts ComfyUI. --run may start it through produce_chapter_clip.
 Always pass --force (or rely on the new idempotency key) so a rejected SHA is
@@ -126,9 +128,36 @@ def run_rerender(
             "rejected_reason": rejected_clip_reason(sha),
             "asset_sha256": sha,
         }
+    created = str(getattr(result, "outcome", "")) == "SOCIAL_READY" and bool(asset)
+    clip_path = ""
+    if created and Path(str(asset)).is_file():
+        final = dest_dir / f"{date}-{novel}-tiktok.mp4"
+        shutil.copy2(str(asset), final)
+        sidecar = {
+            "schema": 1,
+            "date": date,
+            "item_id": pre["item_id"],
+            "source_character_intent": pre["source_character_intent"],
+            "CHARACTER_ID": pre["character_id"],
+            "character_id": pre["character_id"],
+            "asset_role": pre["asset_role"],
+            "depicted_characters": list(pre["depicted_characters"]),
+            "canonical_intent": pre["canonical_intent"],
+            "prompt_profile": pre["prompt_profile"],
+            "asset_sha256": sha,
+            "source_image_sha256": getattr(result, "source_image_sha256", None),
+            "backend": getattr(result, "backend_used", None),
+            "outcome": getattr(result, "outcome", None),
+            "workflow_id": getattr(result, "workflow_id", None) or f"rerender-{date}-{novel}",
+            "reused_existing": bool(getattr(result, "reused_existing", False)),
+            "force": bool(force),
+        }
+        (dest_dir / (final.name + ".clip.json")).write_text(json.dumps(sidecar, indent=1), encoding="utf-8")
+        clip_path = str(final)
     out = {
         **pre,
-        "created": str(getattr(result, "outcome", "")) == "SOCIAL_READY" and bool(asset),
+        "created": created,
+        "clip": clip_path,
         "outcome": getattr(result, "outcome", None),
         "hold_reason": getattr(result, "hold_reason", None),
         "asset_path": str(asset) if asset else "",
@@ -138,7 +167,11 @@ def run_rerender(
         "output_dir": str(dest_dir),
         "replace_item_command": (
             f'.\\.venv-gpu\\Scripts\\python.exe -m tools.daily_pack_build --replace-item {date} '
-            f'--item {novel}-tiktok --from "<NEW_CLIP_MP4>" --by Research'
+            f'--item {novel}-tiktok --from "{clip_path or "<NEW_CLIP_MP4>"}" --by Research'
+        ),
+        "review_command": (
+            f'.\\.venv-gpu\\Scripts\\python.exe -m tools.daily_pack_build --review {date} '
+            f'--item {novel}-tiktok --by Social'
         ),
     }
     (dest_dir / "rerender-result.json").write_text(json.dumps(out, indent=1), encoding="utf-8")

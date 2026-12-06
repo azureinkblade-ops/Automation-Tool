@@ -1,0 +1,176 @@
+"""tools/pack_posted.py: posted.json is written atomically, never touches manifest.json, and is outside the approval hash."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from tests.test_daily_pack_build import Clock, Runner, fake_git, write_pack
+from tools import daily_pack_build as dpb
+from tools import pack_posted as pp
+
+DATE = "2026-12-08"
+
+
+@pytest.fixture
+def env(tmp_path):
+    (tmp_path / "grok-jobs").mkdir()
+    (tmp_path / "daily-social").mkdir()
+    clock = Clock()
+
+    def make(runner=None):
+        return dpb.PackBuilder(tmp_path, now=clock.now, sleep=clock.sleep, run_runner=runner or Runner(),
+                               probe_duration=lambda p: float(p.read_bytes().split(b"-")[1]),
+                               git=fake_git(), alive=lambda pid: False)
+
+    return tmp_path, make
+
+
+def pack_with_platforms(root: Path) -> Path:
+    live = root / "daily-social" / DATE
+    write_pack(live, DATE)
+    manifest = json.loads((live / "manifest.json").read_text())
+    manifest["items"][0].update(platform="tiktok", posted_url="", posted_at="")
+    manifest["items"][1].update(platform="facebook")
+    (live / "manifest.json").write_text(json.dumps(manifest))
+    return live
+
+
+def sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_record_pack_post_writes_only_posted_json(env):
+    root, make = env
+    b = make()
+    live = pack_with_platforms(root)
+    assert b.approve(DATE, "Social") == 0
+    manifest_bytes = (live / "manifest.json").read_bytes()
+    manifest_mtime = (live / "manifest.json").stat().st_mtime_ns
+    approved_bytes = (live / "APPROVED.json").read_bytes()
+    digest = dpb.pack_files_digest(live)
+    entry = pp.record_pack_post(live, "a", "TikTok", "https://www.tiktok.com/@x/video/1", "2026-12-08T09:03:00-07:00")
+    assert entry["platform"] == "tiktok" and entry["url"].endswith("/video/1")
+    posted = json.loads((live / "posted.json").read_text())
+    assert posted["date"] == DATE and posted["posts"][0]["item"] == "a" and posted["posts"][0]["posted_at"] == "2026-12-08T09:03:00-07:00"
+    # manifest.json and the approval are byte-identical; the approval hash and the pack digest ignore posted.json
+    assert (live / "manifest.json").read_bytes() == manifest_bytes
+    assert (live / "manifest.json").stat().st_mtime_ns == manifest_mtime
+    assert (live / "APPROVED.json").read_bytes() == approved_bytes
+    assert dpb.approval_problems(live, dpb.read_approval(live), b.probe) == []
+    assert dpb.pack_files_digest(live) == digest
+    assert dpb.PACK_HASH_IGNORED_FILES == {"posted.json", "posted.json.lock"}
+    check = dpb.validate_pack(live, b.probe)
+    assert check["ok"] and check["posted"] == [{"item": "a", "platform": "tiktok",
+                                                 "url": "https://www.tiktok.com/@x/video/1", "posted_at": "2026-12-08T09:03:00-07:00"}]
+    assert sorted(p.name for p in live.iterdir() if p.is_file()) == ["APPROVED.json", "manifest.json", "posted.json"]
+
+
+def test_record_again_replaces_and_keeps_history(env):
+    root, _ = env
+    live = pack_with_platforms(root)
+    pp.record_pack_post(live, "a", "tiktok", "https://t.example/1", "2026-12-08T09:03:00-07:00")
+    pp.record_pack_post(live, "b", "facebook", "https://f.example/1", "2026-12-08T09:04:00-07:00")
+    pp.record_pack_post(live, "a", "tiktok", "https://t.example/2", "2026-12-08T09:30:00-07:00")
+    posts = pp.read_posted(live)["posts"]
+    assert len(posts) == 2
+    a = next(p for p in posts if p["item"] == "a")
+    assert a["url"] == "https://t.example/2" and a["history"][0]["url"] == "https://t.example/1"
+
+
+@pytest.mark.parametrize("args,expect", [
+    (("zzz", "tiktok", "https://t.example/1", "2026-12-08T09:00:00-07:00"), "ITEM_NOT_FOUND:zzz"),
+    (("a", "facebook", "https://t.example/1", "2026-12-08T09:00:00-07:00"), "PLATFORM_MISMATCH"),
+    (("a", "tiktok", "ftp://t.example/1", "2026-12-08T09:00:00-07:00"), "URL_NOT_HTTP"),
+    (("a", "tiktok", "", "2026-12-08T09:00:00-07:00"), "URL_NOT_HTTP"),
+    (("a", "tiktok", "https://t.example/1", "yesterday"), "POSTED_AT_NOT_ISO"),
+    (("a", "tiktok", "https://t.example/1", ""), "POSTED_AT_MISSING"),
+    (("a", "", "https://t.example/1", "2026-12-08T09:00:00-07:00"), "PLATFORM_MISSING"),
+    (("", "tiktok", "https://t.example/1", "2026-12-08T09:00:00-07:00"), "ITEM_MISSING"),
+])
+def test_bad_input_writes_nothing(env, args, expect):
+    root, _ = env
+    live = pack_with_platforms(root)
+    with pytest.raises(pp.PostRecordError, match=expect):
+        pp.record_pack_post(live, *args)
+    assert not (live / "posted.json").exists() and not (live / "posted.json.lock").exists()
+
+
+def test_missing_pack_or_manifest(tmp_path):
+    with pytest.raises(pp.PostRecordError, match="PACK_MISSING"):
+        pp.record_pack_post(tmp_path / "nope", "a", "tiktok", "https://t.example/1", "2026-12-08T09:00:00-07:00")
+    (tmp_path / "empty").mkdir()
+    with pytest.raises(pp.PostRecordError, match="MANIFEST_MISSING_OR_UNREADABLE"):
+        pp.record_pack_post(tmp_path / "empty", "a", "tiktok", "https://t.example/1", "2026-12-08T09:00:00-07:00")
+
+
+def test_write_is_atomic_when_the_replace_fails(env, monkeypatch):
+    root, _ = env
+    live = pack_with_platforms(root)
+    pp.record_pack_post(live, "a", "tiktok", "https://t.example/1", "2026-12-08T09:00:00-07:00")
+    before = (live / "posted.json").read_bytes()
+    real = os.replace
+
+    def failing(src, dst, *a, **k):
+        if str(dst).endswith("posted.json"):
+            raise OSError("simulated crash before the swap")
+        return real(src, dst, *a, **k)
+
+    monkeypatch.setattr(pp.os, "replace", failing)
+    with pytest.raises(OSError):
+        pp.record_pack_post(live, "b", "facebook", "https://f.example/1", "2026-12-08T09:05:00-07:00")
+    monkeypatch.undo()
+    assert (live / "posted.json").read_bytes() == before  # the old file is intact
+    assert not (live / "posted.json.lock").exists()  # the lock is released
+
+
+def test_lock_busy_then_stale_lock_is_cleared(env, monkeypatch):
+    root, _ = env
+    live = pack_with_platforms(root)
+    lock = live / "posted.json.lock"
+    lock.write_text("123")
+    monkeypatch.setattr(pp, "LOCK_WAIT_SECONDS", 0.2)
+    with pytest.raises(pp.PostRecordError, match="POSTED_LOCK_BUSY"):
+        pp.record_pack_post(live, "a", "tiktok", "https://t.example/1", "2026-12-08T09:00:00-07:00")
+    old = lock.stat().st_mtime - 3600
+    os.utime(lock, (old, old))
+    pp.record_pack_post(live, "a", "tiktok", "https://t.example/1", "2026-12-08T09:00:00-07:00")
+    assert (live / "posted.json").is_file() and not lock.exists()
+
+
+def test_cli_records_and_shows(env, capsys):
+    root, _ = env
+    live = pack_with_platforms(root)
+    assert pp.main(["--pack", str(live), "--item", "a", "--platform", "tiktok", "--url", "https://t.example/9",
+                    "--posted-at", "2026-12-08T09:03:00-07:00"]) == 0
+    assert pp.main(["--pack", str(live), "--show"]) == 0
+    assert "https://t.example/9" in capsys.readouterr().out
+    assert pp.main(["--pack", str(live), "--item", "a", "--platform", "x", "--url", "https://t.example/9",
+                    "--posted-at", "2026-12-08T09:03:00-07:00"]) == 1
+
+
+def test_posted_json_survives_a_rebuild_swap(env):
+    root, make = env
+    live = root / "daily-social" / DATE
+    write_pack(live, DATE, held=1, tag="old")  # failing pack: the builder replaces it with a passing one
+    manifest = json.loads((live / "manifest.json").read_text())
+    manifest["items"][0]["platform"] = "tiktok"
+    (live / "manifest.json").write_text(json.dumps(manifest))
+    pp.record_pack_post(live, "a", "tiktok", "https://t.example/1", "2026-12-08T09:03:00-07:00")
+    b = make()
+    assert b.run(dates=[DATE]) == 0
+    assert (live / "media" / "EN-still-src.png").read_bytes().startswith(b"png-v1")  # rebuilt
+    assert pp.read_posted(live)["posts"][0]["url"] == "https://t.example/1"
+
+
+def test_locked_manifest_post_fields_are_not_needed_for_the_hash(env):
+    """A manifest that already carries posted_url is hashed as-is; recording a post does not need to edit it."""
+    root, make = env
+    b = make()
+    live = pack_with_platforms(root)
+    assert b.approve(DATE, "Social") == 0
+    pp.record_pack_post(live, "a", "tiktok", "https://t.example/1", "2026-12-08T09:03:00-07:00")
+    assert json.loads((live / "manifest.json").read_text())["items"][0]["posted_url"] == ""

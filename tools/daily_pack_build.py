@@ -36,6 +36,8 @@ expected run, dates still missing in the window, missed-run markers, approved pa
     python daily_pack_build.py --date 2026-12-08 --date 2026-12-09
     python daily_pack_build.py --approve 2026-12-08 --by Research
     python daily_pack_build.py --unapprove 2026-12-08
+    python daily_pack_build.py --replace-item 2026-12-08 --item EN-tiktok --from new/EN-tiktok.mp4 --by Research   # clip: stays approved
+    python daily_pack_build.py --review 2026-12-08 --item EN-tiktok --by Social                 # SHA-bound review, then re-seals
     python daily_pack_build.py --status                      # refresh the status file only
     python daily_pack_build.py --next 5 --dry-run            # plan only, nothing written
 """
@@ -54,6 +56,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 from tools.media_validity import MIN_SOCIAL_VIDEO_SECONDS as MIN_CLIP_SECONDS
+from tools.pack_posted import POSTED_LOCK_NAME, POSTED_NAME, read_posted
+from tools.rejected_clip_shas import is_rejected_clip_sha, rejected_clip_reason
 
 DEFAULT_ROOT = r"C:\Users\David\Documents\Automation tool"
 KOHYA_LORA_SHAS = frozenset({
@@ -74,6 +78,24 @@ LOCK_STALE_SECONDS = 12 * 60 * 60
 LOG_KEEP = 300
 APPROVED_NAME = "APPROVED.json"
 REVIEWS_NAME = "REVIEWS.json"
+# posted.json (Social's post links/times, tools/pack_posted.py) is never part of the approval hash: only manifest.json is hashed.
+PACK_HASH_IGNORED_FILES = frozenset({POSTED_NAME, POSTED_LOCK_NAME})
+REVIEW_STATE_KEY = "review_state"
+REVIEW_STATE_NEEDS_REVIEW = "NEEDS_REVIEW"
+REVIEW_STATE_REVIEWED = "REVIEWED"
+CLIP_SIDECAR_SUFFIX = ".clip.json"
+CLIP_SPEC_DEFAULT = (1080, 1920)
+CLIP_BACKUP_DIRNAME = ("backups", "pack-clip-replace")
+IDENTITY_NEEDS_REVIEW_PREFIX = "IDENTITY_NEEDS_REVIEW:"
+PASS_VERDICTS = frozenset({"pass", "passed", "ok", "approve", "approved"})
+RESTORE_PS1 = "\r\n".join([
+    "$ErrorActionPreference = 'Stop'",
+    "$here = Split-Path -Parent $MyInvocation.MyCommand.Path",
+    "$map = Get-Content -LiteralPath (Join-Path $here 'restore.json') -Raw | ConvertFrom-Json",
+    "foreach ($e in @($map.restore)) { Copy-Item -LiteralPath (Join-Path $here $e.backup) -Destination $e.live -Force; Write-Host \"restored $($e.live)\" }",
+    "foreach ($p in @($map.remove)) { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force; Write-Host \"removed $p\" } }",
+    "",
+])
 SIDECAR_PATH_KEYS = frozenset({
     "IMAGE_PATH", "image_path", "output_path", "output_identity", "outputIdentity", "QUARANTINE_PATH",
 })
@@ -323,9 +345,181 @@ def _manifest_media(item: Mapping[str, Any]) -> list[str]:
     return out
 
 
+def _resolve_ffprobe() -> str | None:
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from tools.video_frame_probe import resolve_ffprobe  # type: ignore
+
+        return resolve_ffprobe()
+    except Exception:
+        return shutil.which("ffprobe")
+
+
+def default_probe_size(path: Path) -> tuple[int, int] | None:
+    """(width, height) of the first video stream via ffprobe, or None when it cannot be read."""
+    ffprobe = _resolve_ffprobe()
+    if not ffprobe:
+        return None
+    try:
+        done = subprocess.run(
+            [ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
+             "-of", "csv=p=0:s=x", str(path)], capture_output=True, text=True, timeout=60)
+        width, height = done.stdout.strip().splitlines()[0].split("x")[:2]
+        return int(width), int(height)
+    except Exception:
+        return None
+
+
+def clip_rels(item: Mapping[str, Any]) -> list[str]:
+    return [rel for rel in _manifest_media(item) if Path(rel).suffix.lower() in CLIP_EXT]
+
+
+def pack_clip_spec(manifest: Mapping[str, Any] | None) -> tuple[int, int]:
+    """The pack's clip size: manifest clipSpec / config clip_width+clip_height, else 1080x1920."""
+    manifest = manifest or {}
+    for holder in (manifest.get("clipSpec"), manifest.get("config")):
+        if isinstance(holder, Mapping):
+            width = holder.get("width", holder.get("clip_width"))
+            height = holder.get("height", holder.get("clip_height"))
+            try:
+                if width and height:
+                    return int(width), int(height)
+            except (TypeError, ValueError):
+                continue
+    return CLIP_SPEC_DEFAULT
+
+
+def pack_files_digest(pack_dir: Path) -> str:
+    """SHA-256 over every pack file (relative path + content) except posted.json and its lock."""
+    pack_dir = Path(pack_dir)
+    h = hashlib.sha256()
+    for path in sorted((p for p in pack_dir.rglob("*") if p.is_file()), key=lambda p: p.relative_to(pack_dir).as_posix()):
+        if path.name in PACK_HASH_IGNORED_FILES or path.name.endswith(".tmp") or ".tmp-" in path.name:
+            continue
+        h.update(path.relative_to(pack_dir).as_posix().encode("utf-8") + b"\0")
+        h.update(sha256_file(path).encode("ascii") + b"\0")
+    return h.hexdigest()
+
+
+def _item_label(item: Mapping[str, Any], index: int) -> str:
+    return str(item.get("id") or item.get("slot") or item.get("label") or index)
+
+
+def clip_needs_review(pack_dir: Path, label: str, item: Mapping[str, Any],
+                      approval: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    """Clips of an item that still need a SHA-bound human review.
+
+    An item is flagged NEEDS_REVIEW (set by a clip --replace-item). It is cleared only by a passing review (REVIEWS.json or
+    APPROVED.json reviews) whose sha256 equals the clip's current sha. An item marked REVIEWED whose clip no longer matches
+    ``reviewed_sha256`` is flagged again.
+    """
+    state = str(item.get(REVIEW_STATE_KEY) or "").strip().upper()
+    if state not in {REVIEW_STATE_NEEDS_REVIEW, REVIEW_STATE_REVIEWED}:
+        return []
+    rels = clip_rels(item)
+    out: list[dict[str, Any]] = []
+    if not rels:
+        return [{"id": label, "media": "", "sha256": "", "verdict": "NEEDS_REVIEW"}] if state == REVIEW_STATE_NEEDS_REVIEW else []
+    reviewed_sha = str(item.get("reviewed_sha256") or "").strip().lower()
+    for rel in rels:
+        path = Path(pack_dir) / rel
+        sha = sha256_file(path) if path.is_file() else ""
+        if state == REVIEW_STATE_REVIEWED and (not reviewed_sha or sha.lower() == reviewed_sha):
+            continue
+        if sha and (pack_approval_clears_identity(approval, label, sha) or item_review_clears(Path(pack_dir), label, sha)):
+            continue
+        out.append({"id": label, "media": rel, "sha256": sha, "verdict": "NEEDS_REVIEW"})
+    return out
+
+
+def item_level_report(pack_dir: Path, items: Sequence[Any], approval: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Per-item status that never changes the pack-level ``ok``: rejected clip SHAs and clips awaiting a SHA-bound review.
+
+    ``itemStatus[id] = {"ok": bool, "reasons": [...]}``; ``blockedItems`` lists the ids of items that are not ok because of a
+    rejected SHA or a pending review (what Social must not post).
+    """
+    pack_dir = Path(pack_dir)
+    status: dict[str, dict[str, Any]] = {}
+    rejected: list[dict[str, Any]] = []
+    needs: list[dict[str, Any]] = []
+    sha_cache: dict[str, str] = {}
+
+    def sha_of(rel: str) -> str:
+        if rel not in sha_cache:
+            path = pack_dir / rel
+            sha_cache[rel] = sha256_file(path) if path.is_file() else ""
+        return sha_cache[rel]
+
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        label = _item_label(item, index)
+        reasons: list[str] = []
+        if str(item.get("status")) != "ready":
+            reasons.append(f"ITEM_NOT_READY:{label}:{item.get('status')}")
+        if item.get("hold_reason"):
+            reasons.append(f"ITEM_HELD:{label}:{item.get('hold_reason')}")
+        for rel in clip_rels(item):
+            sha = sha_of(rel)
+            if sha and is_rejected_clip_sha(sha):
+                rejected.append({"id": label, "media": rel, "sha256": sha, "reason": rejected_clip_reason(sha)})
+                reasons.append(f"REJECTED_CLIP_SHA:{label}:{rel}")
+        for rec in clip_needs_review(pack_dir, label, item, approval):
+            needs.append(rec)
+            reasons.append(f"NEEDS_REVIEW:{label}:{rec['media']}")
+        status[label] = {"ok": not reasons, "reasons": reasons}
+    blocked = sorted({r["id"] for r in rejected} | {r["id"] for r in needs})
+    return {"itemStatus": status, "rejectedItems": rejected, "needsReviewItems": needs, "blockedItems": blocked}
+
+
+def clip_sidecar_path(clip: Path) -> Path:
+    return clip.with_name(clip.name + CLIP_SIDECAR_SUFFIX)
+
+
+def clip_sidecar_problems(sidecar: Mapping[str, Any] | None, item: Mapping[str, Any], clip_sha: str, *,
+                          date: str = "", item_id: str = "") -> tuple[list[str], str]:
+    """Problems with a replacement clip's sidecar and the structured-intent profile it declares.
+
+    Needs structured intent fields that classify to a profile, a declared ``prompt_profile`` equal to that profile, a profile equal
+    to the one the pack item implies, and an ``asset_sha256`` equal to the file.
+    """
+    from tools.backfill_pack_clip_intent import structured_intent_from_pack_item
+    from tools.wan_clip_profile import PROFILE_INTENT_MISSING, classify_wan_profile, structured_fields_from_mapping
+
+    if not isinstance(sidecar, Mapping) or not sidecar:
+        return ["CLIP_SIDECAR_MISSING"], ""
+    problems: list[str] = []
+    profile = classify_wan_profile(**structured_fields_from_mapping(sidecar))
+    if profile == PROFILE_INTENT_MISSING:
+        problems.append("CLIP_SIDECAR_INTENT_MISSING")
+    declared = str(sidecar.get("prompt_profile") or "").strip()
+    if not declared:
+        problems.append("CLIP_SIDECAR_PROFILE_MISSING")
+    elif profile != PROFILE_INTENT_MISSING and declared != profile:
+        problems.append(f"CLIP_SIDECAR_PROFILE_FIELD_MISMATCH:declared={declared}:structured={profile}")
+    item_profile = str(structured_intent_from_pack_item(item).get("prompt_profile") or "")
+    if item_profile == PROFILE_INTENT_MISSING or not item_profile:
+        problems.append("ITEM_INTENT_MISSING")
+    elif profile != PROFILE_INTENT_MISSING and profile != item_profile:
+        problems.append(f"CLIP_PROFILE_MISMATCH:sidecar={profile}:item={item_profile}")
+    claimed = str(sidecar.get("asset_sha256") or sidecar.get("output_sha256") or "").strip().lower()
+    if claimed != str(clip_sha).lower():
+        problems.append(f"CLIP_SIDECAR_SHA_MISMATCH:sidecar={claimed or 'EMPTY'}:file={clip_sha}")
+    for key, want in (("date", date), ("item_id", item_id)):
+        got = sidecar.get(key)
+        if want and got not in (None, "") and str(got) != want:
+            problems.append(f"CLIP_SIDECAR_WRONG_{key.upper()}:{got}!={want}")
+    return problems, profile
+
+
 def validate_pack(pack_dir: Path, probe_duration: Callable[[Path], float | None] | None = None,
-                  min_clip_seconds: float = MIN_CLIP_SECONDS, *, check_identity: bool = True) -> dict[str, Any]:
+                  min_clip_seconds: float = MIN_CLIP_SECONDS, *, check_identity: bool = True,
+                  strict_rejected: bool = False) -> dict[str, Any]:
     """Return {"ok": bool, "reasons": [...], "identityOnly": bool, ...}. Fails closed on anything unreadable.
+
+    Item-level fields (they never change ``ok``): ``itemStatus`` {id: {ok, reasons}}, ``rejectedItems`` (a clip whose sha is in
+    tools/rejected_clip_shas.py), ``needsReviewItems`` (a replaced clip awaiting a SHA-bound review) and ``blockedItems``.
+    With ``strict_rejected`` a rejected clip also fails the whole pack (used for builds and new approvals, never for status).
 
     When check_identity is true (the default), a still whose identity verdict is not a pass
     (REJECT_REVIEW, FAIL_CLOSED, missing, unknown, malformed) fails the pack unless a recorded
@@ -336,7 +530,8 @@ def validate_pack(pack_dir: Path, probe_duration: Callable[[Path], float | None]
     reasons: list[str] = []
     manifest = _read_json(pack_dir / "manifest.json")
     if not isinstance(manifest, dict):
-        return {"ok": False, "reasons": ["MANIFEST_MISSING_OR_UNREADABLE"], "items": 0}
+        return {"ok": False, "reasons": ["MANIFEST_MISSING_OR_UNREADABLE"], "items": 0, "itemStatus": {},
+                "rejectedItems": [], "needsReviewItems": [], "blockedItems": []}
     if str(manifest.get("status")) != "ready":
         reasons.append(f"MANIFEST_STATUS:{manifest.get('status')}")
     summary = manifest.get("summary") if isinstance(manifest.get("summary"), dict) else {}
@@ -395,14 +590,22 @@ def validate_pack(pack_dir: Path, probe_duration: Callable[[Path], float | None]
                     reasons.append(f"CLIP_PROBE_FAILED:{rel}")
                 elif seconds < min_clip_seconds:
                     reasons.append(f"CLIP_TOO_SHORT:{rel}:{seconds:.2f}s")
+    approval = read_approval(pack_dir)
     identity_reasons: list[str] = []
     if check_identity:
-        identity_reasons, _flagged = identity_issues(pack_dir, items)
+        raw_identity, _flagged = identity_issues(pack_dir, items, approval)
+        # A pending clip review is item-level (itemStatus / needsReviewItems), not a pack failure.
+        identity_reasons = [r for r in raw_identity if not str(r).startswith(IDENTITY_NEEDS_REVIEW_PREFIX)]
         reasons.extend(identity_reasons)
+    report = item_level_report(pack_dir, items, approval)
+    if strict_rejected:
+        reasons.extend(f"REJECTED_CLIP_SHA:{r['id']}:{r['media']}" for r in report["rejectedItems"])
     identity_only = identity_only_reasons(reasons)
     return {"ok": not reasons, "reasons": reasons, "items": len(items), "stills": stills, "clips": clips,
             "sourceCommit": manifest.get("sourceCommit"), "identityOnly": identity_only,
-            "identityReasons": identity_reasons}
+            "identityReasons": identity_reasons, **report,
+            "posted": [{k: p.get(k) for k in ("item", "platform", "url", "posted_at")}
+                       for p in read_posted(pack_dir)["posts"] if isinstance(p, dict)]}
 
 
 def looks_gpu_busy(manifest: Mapping[str, Any] | None, output_text: str) -> str | None:
@@ -608,9 +811,15 @@ def identity_issues(pack_dir: Path, items: Sequence[Any] | None = None,
         note = str(item.get("identity_review_note") or "")
         media_rels = [rel for rel in _manifest_media(item)
                       if Path(rel).suffix.lower() in STILL_EXT or Path(rel).suffix.lower() in CLIP_EXT]
+        pending = {rec["media"]: rec for rec in clip_needs_review(pack_dir, label, item, approval)}
         for rel in media_rels:
             path = pack_dir / rel
             sha = sha256_file(path) if path.is_file() else ""
+            if rel in pending:
+                # A replaced clip needs a SHA-bound human review; a sidecar or note can never self-clear it.
+                reasons.append(f"{IDENTITY_NEEDS_REVIEW_PREFIX}{label}:{rel}")
+                cleared_or_flagged.append({"id": label, "media": rel, "sha256": sha, "verdict": "NEEDS_REVIEW", "note": note})
+                continue
             decisions = parse_identity_note_decisions(note)
             sidecar = read_still_identity_decision(path) if path.is_file() else None
             if sidecar:
@@ -912,6 +1121,7 @@ class PackBuilder:
                  sleep: Callable[[float], None] | None = None,
                  run_runner: Callable[[str, Path, str], tuple[int, str]] | None = None,
                  probe_duration: Callable[[Path], float | None] | None = None,
+                 probe_size: Callable[[Path], tuple[int, int] | None] | None = None,
                  git: Callable[..., str] | None = None,
                  alive: Callable[[int], bool] | None = None,
                  min_date: str | None = DEFAULT_MIN_DATE,
@@ -922,6 +1132,7 @@ class PackBuilder:
         self.now = now or (lambda: dt.datetime.now().astimezone())
         self.sleep = sleep or time.sleep
         self.probe = probe_duration or default_probe_duration
+        self.probe_size = probe_size or default_probe_size
         self.git = git
         self.alive = alive or pid_alive
         self.min_date = min_date
@@ -1032,6 +1243,20 @@ class PackBuilder:
             out[date] = flagged
         return out
 
+    def item_flags(self, window: Sequence[str]) -> dict[str, dict[str, list[str]]]:
+        """Per date: ids of items with a rejected clip sha or a clip awaiting review. Item-level only; pack status is unchanged."""
+        out: dict[str, dict[str, list[str]]] = {}
+        for date in window:
+            pack = self.social / date
+            if not pack.is_dir():
+                continue
+            check = validate_pack(pack, self.probe)
+            rejected = sorted({r["id"] for r in check.get("rejectedItems") or []})
+            needs = sorted({r["id"] for r in check.get("needsReviewItems") or []})
+            if rejected or needs:
+                out[date] = {"rejected": rejected, "needsReview": needs}
+        return out
+
     def list_approved(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         if not self.social.is_dir():
@@ -1070,6 +1295,7 @@ class PackBuilder:
         status["windowDates"] = list(window)
         status["needsReviewDates"] = self.needs_review_dates(window)
         status["needsReviewItems"] = self.needs_review_items(window)
+        status["itemFlags"] = self.item_flags(window)
         _write_json(self.status_path, status)
         return status
 
@@ -1091,6 +1317,12 @@ class PackBuilder:
         items = manifest.get("items") if isinstance(manifest, dict) else []
         by_id = {str(it.get("id")): it for it in items if isinstance(it, dict)}
         when = _iso(self.now())
+        passing = str(verdict or "").strip().lower() in PASS_VERDICTS
+        flagged_ids = [str(i).strip() for i in item_ids if str(i).strip() in by_id
+                       and str(by_id[str(i).strip()].get(REVIEW_STATE_KEY) or "").strip().upper() == REVIEW_STATE_NEEDS_REVIEW]
+        if flagged_ids and passing:
+            self._backup_files(f"{date}-{'+'.join(flagged_ids)}-{self.now().strftime('%Y%m%d-%H%M%S')}-clipreview", pack,
+                               ["manifest.json", APPROVED_NAME, REVIEWS_NAME], maybe_new=[REVIEWS_NAME])
         for item_id in item_ids:
             item_id = str(item_id).strip()
             if not item_id:
@@ -1108,6 +1340,8 @@ class PackBuilder:
                    "sha256": primary["sha256"], "media": primary["media"], "files": files, "date": date}
             write_item_review(pack, rec)
             recorded.append(rec)
+            if passing and item_id in flagged_ids:
+                rec["clipReview"] = self._finalize_clip_review(pack, by, rec)
         return recorded
 
     def review_item(self, date: str, item_id: str, by: str, *, verdict: str = "pass") -> int:
@@ -1172,7 +1406,7 @@ class PackBuilder:
                 record.update(result="approve_failed", reasons=["PACK_MISSING"])
                 code = EXIT_FAILED
             else:
-                structural = validate_pack(pack, self.probe, check_identity=False)
+                structural = validate_pack(pack, self.probe, check_identity=False, strict_rejected=True)
                 if not structural["ok"] and not force:
                     record.update(result="approve_failed", reasons=["PACK_FAILED_VALIDATION", *structural["reasons"][:20]])
                     code = EXIT_FAILED
@@ -1210,7 +1444,11 @@ class PackBuilder:
             self.release_lock()
 
     def replace_item(self, date: str, item_id: str, source: str | os.PathLike[str], by: str) -> int:
-        """Replace one item's still through staging. Refuses an approved pack until --unapprove."""
+        """Replace one item's media.
+
+        A still goes through staging and is refused on an approved pack until --unapprove. A clip (an .mp4 given by --from) is
+        swapped in place, also on an approved pack, and only that item becomes NEEDS_REVIEW (see _replace_clip).
+        """
         try:
             parse_date(date)
         except ValueError:
@@ -1230,7 +1468,16 @@ class PackBuilder:
             pack = self.social / date
             record: dict[str, Any] = {"action": "replace_item", "date": date, "item": item_id, "by": by,
                                       "from": str(src), "when": _iso(self.now())}
-            if read_approval(pack):
+            if src.suffix.lower() in CLIP_EXT:
+                if not pack.is_dir():
+                    record.update(result="replace_failed", reasons=["PACK_MISSING"])
+                    code = EXIT_FAILED
+                elif not src.is_file():
+                    record.update(result="replace_failed", reasons=[f"SOURCE_MISSING:{src}"])
+                    code = EXIT_FAILED
+                else:
+                    code = self._replace_clip(pack, date, item_id, src, by, record)
+            elif read_approval(pack):
                 record.update(result="replace_failed", reasons=["PACK_IS_APPROVED (use --unapprove first)"])
                 code = EXIT_FAILED
             elif not pack.is_dir():
@@ -1274,6 +1521,199 @@ class PackBuilder:
             return code
         finally:
             self.release_lock()
+
+    # -- clip replace (in place, also on an approved pack)
+    def _backup_files(self, tag: str, pack: Path, rels: Sequence[str], *, maybe_new: Sequence[str] = ()) -> tuple[Path, dict[str, Any]]:
+        """Copy each existing pack file to <root>/backups/pack-clip-replace/<tag>/pack/<rel> and write restore.json + RESTORE.ps1."""
+        root = self.root.joinpath(*CLIP_BACKUP_DIRNAME) / tag
+        suffix = 1
+        while root.exists():
+            suffix += 1
+            root = self.root.joinpath(*CLIP_BACKUP_DIRNAME) / f"{tag}-{suffix}"
+        (root / "pack").mkdir(parents=True)
+        restore: list[dict[str, str]] = []
+        remove: list[str] = []
+        for rel in dict.fromkeys(rels):
+            live = Path(pack) / rel
+            if live.is_file():
+                dest = root / "pack" / Path(rel)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(live, dest)
+                restore.append({"backup": "pack/" + Path(rel).as_posix(), "live": str(live), "sha256": sha256_file(dest)})
+            elif rel in maybe_new:
+                remove.append(str(live))
+        plan = {"pack": str(pack), "restore": restore, "remove": remove}
+        (root / "restore.json").write_text(json.dumps(plan, indent=2), encoding="utf-8")
+        (root / "RESTORE.ps1").write_bytes(RESTORE_PS1.encode("utf-8"))
+        return root, plan
+
+    @staticmethod
+    def _restore_backup(root: Path, plan: Mapping[str, Any]) -> None:
+        for entry in plan.get("restore") or []:
+            live = Path(entry["live"])
+            tmp = live.with_name(live.name + ".restore.tmp")
+            shutil.copy2(Path(root) / entry["backup"], tmp)
+            os.replace(tmp, live)
+        for path in plan.get("remove") or []:
+            try:
+                Path(path).unlink()
+            except OSError:
+                pass
+
+    def _reseal(self, pack: Path, by: str, reason: str, new_manifest_sha: str) -> dict[str, Any]:
+        """Atomically re-bind APPROVED.json to the current manifest.json (the caller has already backed APPROVED.json up)."""
+        approval = _read_json(approval_marker(pack))
+        if not isinstance(approval, dict):
+            raise OSError("APPROVED_UNREADABLE")
+        previous = str(approval.get("manifestSha256") or "")
+        approval["manifestSha256"] = new_manifest_sha
+        history = approval.get("resealed")
+        history = list(history) if isinstance(history, list) else []
+        history.append({"when": _iso(self.now()), "by": by, "reason": reason,
+                        "previousManifestSha256": previous, "newManifestSha256": new_manifest_sha})
+        approval["resealed"] = history
+        _write_json(approval_marker(pack), approval)
+        return {"previousManifestSha256": previous, "newManifestSha256": new_manifest_sha}
+
+    def _finalize_clip_review(self, pack: Path, by: str, rec: Mapping[str, Any]) -> dict[str, Any]:
+        """After a passing SHA-bound review of a NEEDS_REVIEW item: mark it REVIEWED in the manifest and re-seal APPROVED.json."""
+        manifest_path = pack / "manifest.json"
+        manifest = _read_json(manifest_path)
+        items = manifest.get("items") if isinstance(manifest, dict) else None
+        item = next((it for it in (items or []) if isinstance(it, dict) and str(it.get("id")) == str(rec.get("id"))), None)
+        if item is None:
+            return {"finalized": False, "reason": "ITEM_NOT_FOUND"}
+        shas = [str(f.get("sha256") or "") for f in rec.get("files") or []
+                if Path(str(f.get("media") or "")).suffix.lower() in CLIP_EXT]
+        if not shas or not all(shas):
+            return {"finalized": False, "reason": "CLIP_SHA_EMPTY"}
+        approval = read_approval(pack)
+        before = sha256_file(manifest_path)
+        sealed = bool(approval) and not approval.get("invalid") and str(approval.get("manifestSha256") or "").lower() == before.lower()
+        item[REVIEW_STATE_KEY] = REVIEW_STATE_REVIEWED
+        item["reviewed_by"] = by
+        item["reviewed_at"] = rec.get("when")
+        item["reviewed_sha256"] = shas[0]
+        _write_json(manifest_path, manifest)
+        out: dict[str, Any] = {"finalized": True, "approvalResealed": False}
+        if sealed:
+            out.update(self._reseal(pack, by, f"clip_review:{rec.get('id')}", sha256_file(manifest_path)))
+            out["approvalResealed"] = True
+        elif approval:
+            out["reason"] = "APPROVAL_NOT_SEALED_TO_PREVIOUS_MANIFEST (not re-sealed)"
+        return out
+
+    def _replace_clip(self, pack: Path, date: str, item_id: str, src: Path, by: str, record: dict[str, Any]) -> int:
+        """Swap one item's clip for ``src`` without unapproving the pack.
+
+        Requires: an .mp4 at least MIN_CLIP_SECONDS long, the pack's clip size (default 1080x1920), a sha that is not rejected,
+        and a ``<mp4>.clip.json`` sidecar with structured intent, a prompt_profile and asset_sha256 that match the file and the
+        item's profile. The old clip, sidecar, manifest, APPROVED.json and REVIEWS.json are backed up first (with RESTORE.ps1). The
+        file is swapped atomically, the manifest entry updated and ONLY that item set to NEEDS_REVIEW, and APPROVED.json
+        (if present and sealed to the current manifest) is re-sealed atomically. Any failure rolls everything back.
+        """
+        def fail(reasons: Sequence[str], **extra: Any) -> int:
+            record.update(result="replace_failed", reasons=list(reasons)[:40], **extra)
+            return EXIT_FAILED
+
+        manifest_path = pack / "manifest.json"
+        manifest = _read_json(manifest_path)
+        if not isinstance(manifest, dict) or not manifest_path.is_file():
+            return fail(["MANIFEST_MISSING_OR_UNREADABLE"])
+        before_manifest_sha = sha256_file(manifest_path)
+        approval = read_approval(pack)
+        if approval is not None:
+            if approval.get("invalid"):
+                return fail(["APPROVED_MARKER_UNREADABLE"])
+            if str(approval.get("manifestSha256") or "").lower() != before_manifest_sha.lower():
+                return fail([f"APPROVED_MANIFEST_SHA_MISMATCH:expected={approval.get('manifestSha256')}:actual={before_manifest_sha}"])
+        item = next((it for it in (manifest.get("items") or []) if isinstance(it, dict) and str(it.get("id")) == item_id), None)
+        if item is None:
+            return fail([f"ITEM_NOT_FOUND:{item_id}"])
+        rels = clip_rels(item)
+        if not rels:
+            return fail([f"ITEM_HAS_NO_CLIP:{item_id}"])
+        if len(rels) > 1:
+            return fail([f"ITEM_HAS_MULTIPLE_CLIPS:{item_id}"])
+        rel = rels[0]
+        live = pack / rel
+        try:
+            live.resolve().relative_to(pack.resolve())
+        except ValueError:
+            return fail([f"CLIP_PATH_OUTSIDE_PACK:{rel}"])
+        reasons: list[str] = []
+        if src.suffix.lower() != ".mp4":
+            reasons.append(f"SOURCE_NOT_MP4:{src.name}")
+        if src.resolve() == live.resolve():
+            reasons.append("SOURCE_IS_THE_PACK_CLIP")
+        new_sha = sha256_file(src)
+        old_sha = sha256_file(live) if live.is_file() else ""
+        if is_rejected_clip_sha(new_sha):
+            reasons.append(f"REJECTED_CLIP_SHA:{new_sha}:{rejected_clip_reason(new_sha)}")
+        if old_sha and new_sha.lower() == old_sha.lower():
+            reasons.append("CLIP_UNCHANGED_SAME_SHA")
+        seconds = self.probe(src)
+        if seconds is None:
+            reasons.append("CLIP_PROBE_FAILED")
+        elif seconds < MIN_CLIP_SECONDS:
+            reasons.append(f"CLIP_TOO_SHORT:{seconds:.2f}s<{MIN_CLIP_SECONDS}s")
+        want = pack_clip_spec(manifest)
+        size = self.probe_size(src)
+        if size is None:
+            reasons.append("CLIP_SIZE_PROBE_FAILED")
+        elif tuple(size) != tuple(want):
+            reasons.append(f"CLIP_SIZE_MISMATCH:got={size[0]}x{size[1]}:want={want[0]}x{want[1]}")
+        sidecar_src = clip_sidecar_path(src)
+        sidecar = _read_json(sidecar_src) if sidecar_src.is_file() else None
+        problems, profile = clip_sidecar_problems(sidecar, item, new_sha, date=date, item_id=item_id)
+        reasons.extend(problems)
+        record.update(newSha256=new_sha, oldSha256=old_sha, clip=rel, promptProfile=profile or None)
+        if reasons:
+            return fail(reasons)
+
+        before = validate_pack(pack, self.probe)
+        run_id = self.now().strftime("%Y%m%d-%H%M%S")
+        side_rel = rel + CLIP_SIDECAR_SUFFIX
+        backup, plan = self._backup_files(f"{date}-{item_id}-{run_id}-clipreplace", pack,
+                                          ["manifest.json", rel, side_rel, APPROVED_NAME, REVIEWS_NAME],
+                                          maybe_new=[side_rel])
+        record.update(backupDir=str(backup), restoreScript=str(backup / "RESTORE.ps1"))
+        tmp_clip = live.with_name(live.name + f".new-{run_id}")
+        tmp_side = live.with_name(live.name + CLIP_SIDECAR_SUFFIX + f".new-{run_id}")
+        try:
+            live.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, tmp_clip)
+            if sha256_file(tmp_clip).lower() != new_sha.lower():
+                raise OSError("COPY_SHA_MISMATCH")
+            shutil.copyfile(sidecar_src, tmp_side)
+            os.replace(tmp_clip, live)
+            os.replace(tmp_side, clip_sidecar_path(live))
+            when = _iso(self.now())
+            item["clip_replaced"] = {"previous_sha256": old_sha, "new_sha256": new_sha, "by": by, "when": when,
+                                     "source": str(src), "prompt_profile": profile, "backup": str(backup)}
+            item[REVIEW_STATE_KEY] = REVIEW_STATE_NEEDS_REVIEW
+            for stale in ("reviewed_by", "reviewed_at", "reviewed_sha256"):
+                item.pop(stale, None)
+            _write_json(manifest_path, manifest)
+            resealed = None
+            if approval is not None:
+                resealed = self._reseal(pack, by, f"clip_replace:{item_id}", sha256_file(manifest_path))
+            after = validate_pack(pack, self.probe)
+            introduced = [r for r in after["reasons"] if r not in before["reasons"]]
+            if introduced:
+                raise OSError("VALIDATE_PACK_REGRESSED:" + "; ".join(introduced[:5]))
+        except Exception as exc:  # roll everything back from the backup
+            for tmp in (tmp_clip, tmp_side):
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+            self._restore_backup(backup, plan)
+            return fail([f"SWAP_FAILED_ROLLED_BACK:{exc}"], backupDir=str(backup))
+        record.update(result="replaced_clip", reasons=[], needsReview=item_id, approvalResealed=resealed is not None,
+                      reseal=resealed, manifestSha256=sha256_file(manifest_path),
+                      next=f"Social: --review {date} --item {item_id} --by <name> (or --approve {date} --by <name> --reviewed-items {item_id})")
+        return EXIT_OK
 
     def _swap_replaced_still(self, pack: Path, date: str, item_id: str, still_rels: Sequence[str],
                              src: Path, sidecar: Mapping[str, Any], by: str, record: dict[str, Any]) -> int:
@@ -1561,7 +2001,7 @@ class PackBuilder:
         reasons: list[str] = []
         if code != 0:
             reasons.append(f"RUNNER_EXIT:{code}")
-        check = validate_pack(staged, self.probe)
+        check = validate_pack(staged, self.probe, strict_rejected=True)
         reasons.extend(check["reasons"])
         if check.get("sourceCommit") != source["sourceCommit"] and not reasons:
             reasons.append(f"SOURCE_COMMIT_MISMATCH:{check.get('sourceCommit')}!={source['sourceCommit']}")
@@ -1576,6 +2016,8 @@ class PackBuilder:
                 prev = self.social / f"{date}-prev-{run_id}"
                 os.replace(target, prev)
             os.replace(staged, target)
+            if prev is not None and (prev / POSTED_NAME).is_file() and not (target / POSTED_NAME).exists():
+                shutil.copy2(prev / POSTED_NAME, target / POSTED_NAME)  # post links must survive a rebuild swap
         except OSError as exc:
             if prev is not None and prev.exists() and not target.exists():
                 os.replace(prev, target)
@@ -1675,8 +2117,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--review", metavar="DATE", help="record a per-item identity review (requires --item and --by)")
     ap.add_argument("--item", default=None, help="item id for --review or --replace-item")
     ap.add_argument("--verdict", default="pass", help="review verdict (default: pass)")
-    ap.add_argument("--replace-item", metavar="DATE", help="replace one still from --from (requires --item and --by)")
-    ap.add_argument("--from", dest="from_path", default=None, help="source still for --replace-item")
+    ap.add_argument("--replace-item", metavar="DATE", help="replace one item from --from (requires --item and --by): a still (refused on an approved pack) or an .mp4 clip with a .clip.json sidecar (swapped in place on an approved pack; only that item becomes NEEDS_REVIEW)")
+    ap.add_argument("--from", dest="from_path", default=None, help="source still, or .mp4 clip (with <mp4>.clip.json beside it), for --replace-item")
     ap.add_argument("--unapprove", metavar="DATE", help="remove APPROVED.json for a date")
     ap.add_argument("--by", default=None, help="name recorded with --approve, --review or --replace-item")
     ap.add_argument("--dry-run", action="store_true")

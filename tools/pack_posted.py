@@ -1,0 +1,191 @@
+"""Record where and when Social posted a pack item, without touching the approved manifest.
+
+``record_pack_post(pack, item, platform, url, posted_at)`` upserts one entry in ``<pack>/posted.json`` with an atomic
+replace (tmp file + fsync + os.replace, under an O_EXCL lock file). It never opens ``manifest.json`` for writing, so
+the approval hash (``APPROVED.json`` manifestSha256, which covers manifest.json only) is unaffected. ``validate_pack``
+and ``approval_problems`` ignore ``posted.json``.
+
+    from tools.pack_posted import record_pack_post
+    record_pack_post("daily-social/2026-12-08", "EN-tiktok", "tiktok", "https://www.tiktok.com/@x/video/1",
+                     "2026-12-08T09:03:00-07:00")
+
+    python -m tools.pack_posted --pack <dir> --item EN-tiktok --platform tiktok --url https://... --posted-at 2026-12-08T09:03:00-07:00
+    python -m tools.pack_posted --pack <dir> --show
+
+An entry is keyed by (item, platform). Recording the same key again replaces the entry and keeps the earlier values
+under ``history``. The item must exist in the manifest and, when the manifest item names a platform, must match it.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+POSTED_NAME = "posted.json"
+POSTED_LOCK_NAME = "posted.json.lock"
+SCHEMA = 1
+LOCK_WAIT_SECONDS = 10.0
+LOCK_STALE_SECONDS = 60.0
+
+
+class PostRecordError(ValueError):
+    """Raised with a stable reason token; nothing is written."""
+
+
+def _now() -> dt.datetime:
+    return dt.datetime.now().astimezone()
+
+
+def _read_json(path: Path) -> Any:
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    except Exception:
+        return None
+
+
+def _norm_platform(value: Any) -> str:
+    return str(value or "").strip().lower()
+
+
+def _manifest_item(pack: Path, item_id: str) -> dict[str, Any]:
+    manifest = _read_json(pack / "manifest.json")
+    if not isinstance(manifest, dict):
+        raise PostRecordError("MANIFEST_MISSING_OR_UNREADABLE")
+    for item in manifest.get("items") or []:
+        if isinstance(item, dict) and str(item.get("id")) == item_id:
+            return item
+    raise PostRecordError(f"ITEM_NOT_FOUND:{item_id}")
+
+
+def _check_posted_at(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        raise PostRecordError("POSTED_AT_MISSING")
+    try:
+        dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise PostRecordError(f"POSTED_AT_NOT_ISO:{text}") from exc
+    return text
+
+
+def read_posted(pack: str | os.PathLike[str]) -> dict[str, Any]:
+    """The parsed posted.json, or an empty skeleton when absent or unreadable."""
+    data = _read_json(Path(pack) / POSTED_NAME)
+    if isinstance(data, dict) and isinstance(data.get("posts"), list):
+        return data
+    return {"schema": SCHEMA, "date": Path(pack).name, "posts": []}
+
+
+class _Lock:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.fd: int | None = None
+
+    def __enter__(self) -> "_Lock":
+        deadline = time.monotonic() + LOCK_WAIT_SECONDS
+        while True:
+            try:
+                self.fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(self.fd, str(os.getpid()).encode())
+                return self
+            except FileExistsError:
+                try:
+                    if time.time() - self.path.stat().st_mtime > LOCK_STALE_SECONDS:
+                        self.path.unlink()
+                        continue
+                except OSError:
+                    continue
+                if time.monotonic() > deadline:
+                    raise PostRecordError("POSTED_LOCK_BUSY")
+                time.sleep(0.05)
+
+    def __exit__(self, *exc: Any) -> None:
+        if self.fd is not None:
+            os.close(self.fd)
+        try:
+            self.path.unlink()
+        except OSError:
+            pass
+
+
+def _atomic_write(path: Path, payload: Any) -> None:
+    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2, ensure_ascii=False)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def record_pack_post(pack: str | os.PathLike[str], item: str, platform: str, url: str, posted_at: str,
+                     *, now: dt.datetime | None = None) -> dict[str, Any]:
+    """Write or update the post record for (item, platform) in <pack>/posted.json. Returns the stored entry.
+
+    Raises PostRecordError (nothing written) for a missing pack/manifest/item, a platform that does not match the item,
+    a non-http(s) URL, or a posted_at that is not ISO-8601. manifest.json is only read.
+    """
+    pack = Path(pack)
+    if not pack.is_dir():
+        raise PostRecordError("PACK_MISSING")
+    item_id = str(item or "").strip()
+    if not item_id:
+        raise PostRecordError("ITEM_MISSING")
+    plat = _norm_platform(platform)
+    if not plat:
+        raise PostRecordError("PLATFORM_MISSING")
+    link = str(url or "").strip()
+    if not (link.lower().startswith("https://") or link.lower().startswith("http://")) or " " in link:
+        raise PostRecordError(f"URL_NOT_HTTP:{link}")
+    stamp = _check_posted_at(posted_at)
+    manifest_item = _manifest_item(pack, item_id)
+    item_platform = _norm_platform(manifest_item.get("platform"))
+    if item_platform and item_platform != plat:
+        raise PostRecordError(f"PLATFORM_MISMATCH:item={item_platform}:given={plat}")
+    recorded_at = (now or _now()).isoformat(timespec="seconds")
+    with _Lock(pack / POSTED_LOCK_NAME):
+        data = read_posted(pack)
+        posts = [p for p in data["posts"] if isinstance(p, dict)]
+        entry: dict[str, Any] = {"item": item_id, "platform": plat, "url": link, "posted_at": stamp,
+                                 "recorded_at": recorded_at}
+        previous = next((p for p in posts if str(p.get("item")) == item_id and _norm_platform(p.get("platform")) == plat), None)
+        if previous is not None:
+            history = list(previous.get("history") or [])
+            history.append({k: previous.get(k) for k in ("url", "posted_at", "recorded_at")})
+            entry["history"] = history
+            posts = [p for p in posts if p is not previous]
+        posts.append(entry)
+        out = {"schema": SCHEMA, "date": pack.name, "posts": posts, "updatedAt": recorded_at}
+        _atomic_write(pack / POSTED_NAME, out)
+    return entry
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--pack", required=True, help="the pack folder, e.g. daily-social/2026-12-08")
+    ap.add_argument("--show", action="store_true", help="print posted.json and exit")
+    ap.add_argument("--item")
+    ap.add_argument("--platform")
+    ap.add_argument("--url")
+    ap.add_argument("--posted-at", dest="posted_at")
+    args = ap.parse_args(argv)
+    if args.show:
+        print(json.dumps(read_posted(args.pack), indent=2))
+        return 0
+    if not (args.item and args.platform and args.url and args.posted_at):
+        ap.error("--item, --platform, --url and --posted-at are required")
+    try:
+        entry = record_pack_post(args.pack, args.item, args.platform, args.url, args.posted_at)
+    except PostRecordError as exc:
+        print(f"POST_NOT_RECORDED: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(entry, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

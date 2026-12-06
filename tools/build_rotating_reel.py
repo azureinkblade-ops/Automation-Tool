@@ -28,8 +28,9 @@ from typing import Any, Callable, Mapping, Sequence
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-from tools.daily_pack_build import read_approval, validate_pack
+from tools.daily_pack_build import CLIP_SIDECAR_SUFFIX, read_approval, sha256_file, validate_pack
 from tools.media_validity import MIN_SOCIAL_VIDEO_SECONDS
+from tools.rejected_clip_shas import is_rejected_clip_sha, rejected_clip_reason
 
 WIDTH, HEIGHT, FPS = 1080, 1920, 30
 MIN_SECONDS, MAX_SECONDS = 60.0, 90.0
@@ -264,6 +265,24 @@ def _workflow_novel_matches(workflow: str, novel: str) -> bool:
     return f"-{novel}-" in f"-{head}-"
 
 
+def _replaced_clip_sidecar_ok(clip: Path, sha: str, novel: str | None) -> bool:
+    side = clip.with_name(clip.name + CLIP_SIDECAR_SUFFIX)
+    try:
+        data = json.loads(side.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    workflow = str(data.get("workflow_id") or "")
+    if str(data.get("asset_sha256") or "").lower() != sha.lower():
+        return False
+    if str(data.get("backend") or data.get("backend_used") or "") != WAN_BACKEND:
+        return False
+    if str(data.get("outcome") or "") != "SOCIAL_READY" or not workflow:
+        return False
+    return not novel or _workflow_novel_matches(workflow, novel)
+
+
 def wan_provenance_problems(media: Path, clip: Path, novel: str | None = None) -> list[str]:
     """Trace the pack clip to a SOCIAL_READY wan_22 media record and a READY wan_22 I2V job. [] when it checks out."""
     store = Path(media) / WAN_BACKEND
@@ -271,6 +290,10 @@ def wan_provenance_problems(media: Path, clip: Path, novel: str | None = None) -
     records = [r for r in _load_json_dir(store / "media_records")
                if sha in {str(r.get("presented_video_sha256") or "").lower(), str(r.get("asset_sha256") or "").lower()}]
     if not records:
+        # A clip swapped in by `daily_pack_build --replace-item` has no wan_22 store records inside this pack. Its sha-bound
+        # <clip>.clip.json (checked at replace time) is the provenance, and the item must still pass its SHA-bound review.
+        if _replaced_clip_sidecar_ok(clip, sha, novel):
+            return []
         return ["WAN_PROVENANCE_MISSING"]
     if novel:
         own = [r for r in records if _workflow_novel_matches(str(r.get("workflow_id") or ""), novel)]
@@ -341,6 +364,9 @@ def collect_reel_inputs(pack: Path, novels: Sequence[str], *,
     approved = bool(approval) and not approval.get("invalid")
     check = validate_pack(pack, duration_fn)
     reasons = list(check.get("reasons") or [])
+    manifest_file = pack / "manifest.json"
+    manifest_matches_approval = bool(approved) and manifest_file.is_file() and (
+        sha256_file(manifest_file).lower() == str(approval.get("manifestSha256") or "").lower())
 
     problems: dict[str, list[str]] = {}
     collected: list[dict[str, Any]] = []
@@ -360,6 +386,12 @@ def collect_reel_inputs(pack: Path, novels: Sequence[str], *,
         chapter = item.get("source_chapter")
         clip_rels = [str(m) for m in (item.get("media") or []) if str(m).lower().endswith(".mp4")]
         issues += _validation_reasons_for(reasons, novel, clip_rels)
+        # Item-level gates (they do not flip the pack): a rejected clip sha, a clip still awaiting its SHA-bound review.
+        item_state = (check.get("itemStatus") or {}).get(str(item.get("id"))) or {}
+        issues += [str(r) for r in item_state.get("reasons") or []
+                   if str(r).startswith(("REJECTED_CLIP_SHA", "NEEDS_REVIEW"))]
+        if approved and not manifest_matches_approval:
+            issues.append("ITEM_NOT_APPROVED:APPROVED_MANIFEST_SHA_MISMATCH")
         clip = still = vertical = None
         seconds = None
         if not media.is_dir():
@@ -386,6 +418,9 @@ def collect_reel_inputs(pack: Path, novels: Sequence[str], *,
                     blob += "\n" + side.read_text(encoding="utf-8", errors="replace").lower()
                 except OSError:
                     pass
+            clip_sha = _sha256(clip)
+            if is_rejected_clip_sha(clip_sha):
+                issues.append(f"REJECTED_CLIP_SHA:{clip.name}:{rejected_clip_reason(clip_sha)}")
             if _looks_like_svd(blob):
                 issues.append("NOT_WAN:SVD_SIDECAR")
             issues += wan_provenance_problems(media, clip, novel)
