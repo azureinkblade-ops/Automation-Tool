@@ -96,6 +96,30 @@ def source_still_kohya_ok(still: Path) -> tuple[bool, str]:
     return True, ""
 
 
+
+def still_is_inside_pack_folder(still: Path, folder: Path) -> bool:
+    """True when ``still`` resolves to a file inside ``folder`` (not a bank or sibling path)."""
+    try:
+        resolved = Path(still).resolve()
+        root = Path(folder).resolve()
+        return resolved.is_file() and (root in resolved.parents or resolved.parent == root)
+    except OSError:
+        return False
+
+
+def resolve_explicit_still(folder: Path, still: Path) -> tuple[Path | None, str]:
+    """Validate an explicit --still path. Outside the pack folder is a hold, never a fallback."""
+    path = Path(still)
+    try:
+        if not path.exists() or not path.is_file():
+            return None, "VIDEO_REQUIRED_MISSING:SOURCE_STILL_MISSING"
+        if not still_is_inside_pack_folder(path, folder):
+            return None, "VIDEO_REQUIRED_MISSING:SOURCE_STILL_OUTSIDE_PACK"
+        return path.resolve(), ""
+    except OSError:
+        return None, "VIDEO_REQUIRED_MISSING:SOURCE_STILL_MISSING"
+
+
 def pick_source_still(folder: Path, metadata: Mapping[str, Any] | None = None) -> Path | None:
     """Choose the release/promo still in the pack. Never a bank path."""
     folder = Path(folder)
@@ -167,10 +191,16 @@ def build_release_promo_clip(
     result_obj = None
     hold_reason = ""
 
-    source = Path(still) if still is not None else pick_source_still(folder, meta)
-    if source is None or not Path(source).is_file():
-        hold_reason = "VIDEO_REQUIRED_MISSING:SOURCE_STILL_MISSING"
+    source = None
+    if still is not None:
+        source, still_why = resolve_explicit_still(folder, still)
+        if source is None:
+            hold_reason = still_why
     else:
+        source = pick_source_still(folder, meta)
+        if source is None or not Path(source).is_file():
+            hold_reason = "VIDEO_REQUIRED_MISSING:SOURCE_STILL_MISSING"
+    if not hold_reason and source is not None and Path(source).is_file():
         source = Path(source)
         kohya_ok, kohya_why = source_still_kohya_ok(source)
         if not kohya_ok:
@@ -216,7 +246,10 @@ def build_release_promo_clip(
                     produce_kwargs["skip_comfy_guard"] = True
                 result_obj = produce(source, **produce_kwargs)
                 if not getattr(result_obj, "ready", False):
-                    hold_reason = str(getattr(result_obj, "hold_reason", None) or "VIDEO_REQUIRED_MISSING:unknown")
+                    if not str(getattr(result_obj, "asset_path", "") or "").strip():
+                        hold_reason = "VIDEO_REQUIRED_MISSING:CLIP_ASSET_PATH_MISSING"
+                    else:
+                        hold_reason = str(getattr(result_obj, "hold_reason", None) or "VIDEO_REQUIRED_MISSING:unknown")
 
     finished = (now_fn or (lambda: time.strftime("%Y-%m-%d %H:%M:%S")))()
     if hold_reason:
@@ -244,7 +277,31 @@ def build_release_promo_clip(
             "finished_at": finished,
         }
 
-    assert result_obj is not None and result_obj.asset_path
+    if result_obj is None or not str(getattr(result_obj, "asset_path", "") or "").strip():
+        hold_reason = "VIDEO_REQUIRED_MISSING:CLIP_ASSET_PATH_MISSING"
+        retire_promo_video(video)
+        meta.pop("motion_clip", None)
+        meta["mediaHold"] = {
+            "status": "MEDIA_HOLD",
+            "reason": hold_reason,
+            "attempts": list(getattr(result_obj, "attempts", []) or []),
+            "heldAt": finished,
+            "stillPostingBlocked": True,
+        }
+        meta["video"] = ""
+        meta["duration"] = 0.0
+        meta["videoNeedsRebuild"] = True
+        _write_metadata(folder, meta)
+        return {
+            "script": "build_release_promo_clip",
+            "output": str(video),
+            "created": False,
+            "media_hold": True,
+            "message": hold_reason,
+            "source_still": str(source) if source else "",
+            "started_at": started,
+            "finished_at": finished,
+        }
     retire_promo_video(video)
     tmp = folder / (OUTPUT_NAME + ".tmp")
     shutil.copy2(result_obj.asset_path, tmp)
@@ -310,7 +367,13 @@ def inspect_folder(folder: Path, *, still: Path | None = None) -> dict[str, Any]
 
     folder = Path(folder)
     meta = _read_metadata(folder)
-    source = Path(still) if still is not None else pick_source_still(folder, meta)
+    if still is not None:
+        source, still_why = resolve_explicit_still(folder, still)
+        outside = still_why.endswith("SOURCE_STILL_OUTSIDE_PACK")
+    else:
+        source = pick_source_still(folder, meta)
+        still_why = "SOURCE_STILL_MISSING"
+        outside = False
     cfg = cvw.ChapterVideoConfig.from_env({})
     report: dict[str, Any] = {
         "folder": str(folder),
@@ -326,7 +389,7 @@ def inspect_folder(folder: Path, *, still: Path | None = None) -> dict[str, Any]
         "asset_role": "",
     }
     if source is None or not Path(source).is_file():
-        report["reason"] = "SOURCE_STILL_MISSING"
+        report["reason"] = "SOURCE_STILL_OUTSIDE_PACK" if outside else "SOURCE_STILL_MISSING"
         return report
     kohya_ok, kohya_why = source_still_kohya_ok(source)
     report["kohya_ok"] = kohya_ok

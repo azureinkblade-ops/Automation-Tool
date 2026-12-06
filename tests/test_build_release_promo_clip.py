@@ -180,3 +180,44 @@ def test_inspect_dry_run_does_not_need_comfy(tmp_path: Path):
     assert report["ready"] is True
     assert report["frames"] == 73 and report["min_seconds"] == 2.9
     assert report["intent"] == "RELEASE"
+
+
+def test_explicit_still_outside_pack_holds(tmp_path: Path):
+    folder = tmp_path / "pack"
+    folder.mkdir()
+    inside = _png(folder / "SF_127_release.png")
+    _kohya_sidecar(inside, intent="RELEASE", role="release still")
+    outside = _png(tmp_path / "bank" / "other.png")
+    _kohya_sidecar(outside, intent="RELEASE", role="release still")
+    called = {"n": 0}
+
+    def boom(*_a, **_k):
+        called["n"] += 1
+        raise AssertionError("must not produce an outside still")
+
+    result = build_release_promo_clip(folder, still=outside, produce_fn=boom, skip_comfy_guard=True)
+    assert result["media_hold"] is True and called["n"] == 0
+    assert "SOURCE_STILL_OUTSIDE_PACK" in result["message"]
+    assert not (folder / OUTPUT_NAME).exists()
+    report = inspect_folder(folder, still=outside)
+    assert report["ready"] is False and report["reason"] == "SOURCE_STILL_OUTSIDE_PACK"
+
+
+def test_empty_asset_path_fails_closed_to_hold(tmp_path: Path):
+    folder = tmp_path / "pack"
+    still = _png(folder / "SF_127_release.png")
+    _kohya_sidecar(still, intent="RELEASE", role="release still")
+
+    def produce(source, **kw):
+        clip = _clip(tmp_path / "produced.mp4", source_image_path=str(source), source_image_sha256=_sha(source))
+        clip.asset_path = ""
+        return clip
+
+    leftover = folder / OUTPUT_NAME
+    leftover.write_bytes(b"old slideshow")
+    result = build_release_promo_clip(folder, produce_fn=produce, skip_comfy_guard=True, store_root=tmp_path / "store")
+    assert result["media_hold"] is True and result["created"] is False
+    assert "CLIP_ASSET_PATH_MISSING" in result["message"]
+    assert not leftover.exists()
+    meta = json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
+    assert meta["mediaHold"]["reason"].endswith("CLIP_ASSET_PATH_MISSING")
