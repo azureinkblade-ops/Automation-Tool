@@ -51,13 +51,13 @@ class GatedPipelines(CrashyPipelines):
         outer = self
 
         class P:
-            def produce_social_media(self, still, *, workflow_id, seed):
+            def produce_social_media(self, still, *, workflow_id, seed, force=False, **kwargs):
                 if outer.rec.timed_out.is_set():
                     outer.after.append((backend, workflow_id))
                 if outer.block_first and len(outer.log) == 0:
                     outer.rec.blocked.set()
                     outer.rec.release.wait(10)
-                return inner.produce_social_media(still, workflow_id=workflow_id, seed=seed)
+                return inner.produce_social_media(still, workflow_id=workflow_id, seed=seed, force=force, **kwargs)
 
         return P()
 
@@ -142,7 +142,7 @@ def test_guarded_runner_blocks_restart_helpers_once_cancelled(tmp_path):
     class Pipes:
         def __call__(self, backend):
             class P:
-                def produce_social_media(self, still, *, workflow_id, seed):
+                def produce_social_media(self, still, *, workflow_id, seed, force=False, **kwargs):
                     pipes_calls.append(backend)
                     ev.set()  # deadline fires while Wan is running
                     raise ConnectionError("ComfyUI died")

@@ -228,7 +228,7 @@ class FakePipeline:
     def __init__(self, backend, mode, tmp_path, log, duration=73 / 24):
         self.backend, self.mode, self.tmp, self.log, self.duration = backend, mode, tmp_path, log, duration
 
-    def produce_social_media(self, still, *, workflow_id, seed):
+    def produce_social_media(self, still, *, workflow_id, seed, force=False, **kwargs):
         self.log.append((self.backend, workflow_id, seed))
         if self.mode == "hold":
             return mpi.PipelineResult(workflow_id=workflow_id, media_record_id="m", idempotency_key="k", outcome="MEDIA_HOLD",

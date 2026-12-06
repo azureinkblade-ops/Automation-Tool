@@ -131,12 +131,13 @@ def test_lock_busy_then_stale_lock_is_cleared(env, monkeypatch):
     root, _ = env
     live = pack_with_platforms(root)
     lock = live / "posted.json.lock"
-    lock.write_text("123")
+    # a live PID and a fresh timestamp must not be broken
+    lock.write_text(json.dumps({"pid": os.getpid(), "when": pp._now().isoformat(timespec="seconds")}))
     monkeypatch.setattr(pp, "LOCK_WAIT_SECONDS", 0.2)
     with pytest.raises(pp.PostRecordError, match="POSTED_LOCK_BUSY"):
         pp.record_pack_post(live, "a", "tiktok", "https://t.example/1", "2026-12-08T09:00:00-07:00")
-    old = lock.stat().st_mtime - 3600
-    os.utime(lock, (old, old))
+    stale_when = (pp._now() - __import__("datetime").timedelta(minutes=11)).isoformat(timespec="seconds")
+    lock.write_text(json.dumps({"pid": os.getpid(), "when": stale_when}))
     pp.record_pack_post(live, "a", "tiktok", "https://t.example/1", "2026-12-08T09:00:00-07:00")
     assert (live / "posted.json").is_file() and not lock.exists()
 
@@ -174,3 +175,40 @@ def test_locked_manifest_post_fields_are_not_needed_for_the_hash(env):
     assert b.approve(DATE, "Social") == 0
     pp.record_pack_post(live, "a", "tiktok", "https://t.example/1", "2026-12-08T09:03:00-07:00")
     assert json.loads((live / "manifest.json").read_text())["items"][0]["posted_url"] == ""
+
+def test_stale_lock_breaks_only_when_pid_dead_or_older_than_ten_minutes(env, monkeypatch):
+    root, _ = env
+    live = pack_with_platforms(root)
+    lock = live / "posted.json.lock"
+    monkeypatch.setattr(pp, "LOCK_WAIT_SECONDS", 0.2)
+    pp.LOCK_BREAKS.clear()
+
+    # live PID, fresh lock: do not break
+    lock.write_text(json.dumps({"pid": os.getpid(), "when": pp._now().isoformat(timespec="seconds")}))
+    with pytest.raises(pp.PostRecordError, match="POSTED_LOCK_BUSY"):
+        pp.record_pack_post(live, "a", "tiktok", "https://t.example/1", "2026-12-08T09:00:00-07:00")
+    assert lock.is_file() and not (live / "posted.json").exists()
+    assert pp.LOCK_BREAKS == []
+
+    # dead PID, fresh lock: break, log, then write
+    pp.LOCK_BREAKS.clear()
+    lock.write_text(json.dumps({"pid": 999999, "when": pp._now().isoformat(timespec="seconds")}))
+    pp.record_pack_post(live, "a", "tiktok", "https://t.example/1", "2026-12-08T09:00:00-07:00")
+    assert (live / "posted.json").is_file() and not lock.exists()
+    assert pp.LOCK_BREAKS and pp.LOCK_BREAKS[-1]["reason"] == "DEAD_PID"
+
+    # live PID, older than 10 minutes: break, log STALE
+    pp.LOCK_BREAKS.clear()
+    (live / "posted.json").unlink()
+    stale_when = (pp._now() - __import__("datetime").timedelta(minutes=11)).isoformat(timespec="seconds")
+    lock.write_text(json.dumps({"pid": os.getpid(), "when": stale_when}))
+    pp.record_pack_post(live, "a", "tiktok", "https://t.example/2", "2026-12-08T09:10:00-07:00")
+    assert json.loads((live / "posted.json").read_text())["posts"][0]["url"] == "https://t.example/2"
+    assert not lock.exists()
+    assert pp.LOCK_BREAKS and pp.LOCK_BREAKS[-1]["reason"] == "STALE"
+    # the lock we wrote records pid + timestamp
+    # grab it mid-write via a hook: record_pack_post holds the lock only during the write, so inspect format via _parse_lock on a fixture
+    sample = live / "posted.json.lock.sample"
+    sample.write_text(json.dumps({"pid": 1, "when": "2026-12-08T09:00:00-07:00"}))
+    parsed = pp._parse_lock(sample)
+    assert parsed["pid"] == 1 and parsed["when"].startswith("2026-12-08")

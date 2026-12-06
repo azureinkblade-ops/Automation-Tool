@@ -400,3 +400,69 @@ def test_rerender_output_is_accepted_by_replace_item_end_to_end(env):
     assert side["prompt_profile"] == "static_scene" and side["asset_sha256"] == sha(Path(result["clip"]).read_bytes())
     assert b.replace_item(DATE, "EN-tiktok", Path(result["clip"]), "Research") == 0, last(root)["reasons"]
     assert item(live, "EN-tiktok")["review_state"] == "NEEDS_REVIEW"
+
+
+def test_postable_is_item_level_and_stills_stay_postable(env, monkeypatch):
+    root, make, _ = env
+    b = make()
+    live = make_pack(root, b)
+    reject(monkeypatch, sha(OLD_CLIP))
+    check = dpb.validate_pack(live, b.probe)
+    assert check["ok"] is True
+    assert check["itemStatus"]["a"]["postable"] is False
+    assert check["itemStatus"]["b"]["postable"] is True
+    assert check["postableItems"] == ["b"]
+    assert dpb.postable_items(live, b.probe) == ["b"]
+    status = b.refresh_status()
+    assert status["postableItems"][DATE] == ["b"]
+    # missing file is not postable, and does not get invented as postable
+    (live / "media" / "EN-still-src.png").unlink()  # item b
+    check = dpb.validate_pack(live, b.probe)
+    assert check["itemStatus"]["b"]["postable"] is False
+    assert "MEDIA_MISSING:b:media/EN-still-src.png" in check["itemStatus"]["b"]["reasons"]
+    assert "b" not in dpb.postable_items(live, b.probe)
+    assert dpb.postable_items(root / "no-such-pack") == []
+
+
+def test_reviewed_with_empty_or_missing_sha_is_not_postable(env):
+    root, make, _ = env
+    b = make()
+    live = make_pack(root, b)
+    manifest = manifest_of(live)
+    item(live)  # ensure helper imported path works
+    for it in manifest["items"]:
+        if it["id"] == "a":
+            it["review_state"] = "REVIEWED"
+            it.pop("reviewed_sha256", None)
+    (live / "manifest.json").write_text(json.dumps(manifest))
+    approval = approval_of(live)
+    approval["manifestSha256"] = sha((live / "manifest.json").read_bytes())
+    (live / "APPROVED.json").write_text(json.dumps(approval))
+    check = dpb.validate_pack(live, b.probe)
+    assert check["ok"] is True  # pack ok unchanged
+    assert check["itemStatus"]["a"]["postable"] is False
+    assert "a" in check["blockedItems"] and "a" not in check["postableItems"]
+    assert any(r.startswith("NEEDS_REVIEW:a:") for r in check["itemStatus"]["a"]["reasons"])
+    # empty string is the same fail-closed case
+    manifest = manifest_of(live)
+    next(i for i in manifest["items"] if i["id"] == "a")["reviewed_sha256"] = ""
+    (live / "manifest.json").write_text(json.dumps(manifest))
+    approval["manifestSha256"] = sha((live / "manifest.json").read_bytes())
+    (live / "APPROVED.json").write_text(json.dumps(approval))
+    assert "a" not in dpb.postable_items(live, b.probe)
+
+
+def test_review_record_includes_os_user_and_host_as_audit_only(env):
+    root, make, _ = env
+    b = make()
+    live = make_pack(root, b)
+    assert b.replace_item(DATE, "a", make_clip(root), "Research") == 0
+    assert b.review_item(DATE, "a", "Social") == 0
+    rec = last(root)["review"]
+    assert rec["by"] == "Social"
+    assert rec["by_os_user"] and rec["by_host"]
+    assert rec["by_authenticated"] is False  # known limitation: --by is an audit trail, not auth
+    fields = dpb.review_audit_fields("Social")
+    assert fields["by_os_user"] == rec["by_os_user"] and fields["by_host"] == rec["by_host"]
+    stored = json.loads((live / "REVIEWS.json").read_text())["items"]["a"]
+    assert stored["by_authenticated"] is False and stored["by_os_user"] == rec["by_os_user"]

@@ -354,6 +354,13 @@ def test_build_short_reel_and_length_check(tmp_path):
     # default 60-90 window would reject this short fixture reel
     strict = reel.check_reel(out, ffmpeg=ff, ffprobe=fp, min_seconds=60, max_seconds=90, check_freeze=False)
     assert not strict["ok"] and any(r.startswith("TOO_SHORT") for r in strict["reasons"])
+    # source items and SHAs are recorded so a later check_reel_postable can re-verify them
+    sources = result["sources"]
+    assert [s["item_id"] for s in sources] == ["EN-tiktok", "HP-tiktok", "HA-tiktok", "SF-tiktok"]
+    assert all(s["date"] == "2026-12-07" and len(s["sha256"]) == 64 and s["pack"] == str(pack) for s in sources)
+    stored = json.loads((work / "reel-result.json").read_text())
+    assert stored["sources"] == sources
+    assert reel.check_reel_postable(tmp_path / "scratch")["postable"] is True
 
 
 def test_main_check_on_short_reel(tmp_path):

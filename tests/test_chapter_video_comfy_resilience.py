@@ -140,7 +140,7 @@ class CrashyPipelines:
         outer = self
 
         class P:
-            def produce_social_media(self, still, *, workflow_id, seed):
+            def produce_social_media(self, still, *, workflow_id, seed, force=False, **kwargs):
                 outer.log.append((backend, workflow_id))
                 steps = outer.script[backend]
                 step = steps.pop(0) if len(steps) > 1 else steps[0]

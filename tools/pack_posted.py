@@ -1,7 +1,7 @@
 """Record where and when Social posted a pack item, without touching the approved manifest.
 
 ``record_pack_post(pack, item, platform, url, posted_at)`` upserts one entry in ``<pack>/posted.json`` with an atomic
-replace (tmp file + fsync + os.replace, under an O_EXCL lock file). It never opens ``manifest.json`` for writing, so
+replace (tmp file + fsync + os.replace, under an O_EXCL lock file that records the PID and a timestamp). The lock is broken only if that PID is dead or the lock is older than 10 minutes, and the break is logged. It never opens ``manifest.json`` for writing, so
 the approval hash (``APPROVED.json`` manifestSha256, which covers manifest.json only) is unaffected. ``validate_pack``
 and ``approval_problems`` ignore ``posted.json``.
 
@@ -30,7 +30,8 @@ POSTED_NAME = "posted.json"
 POSTED_LOCK_NAME = "posted.json.lock"
 SCHEMA = 1
 LOCK_WAIT_SECONDS = 10.0
-LOCK_STALE_SECONDS = 60.0
+LOCK_STALE_SECONDS = 10 * 60  # break only when the recorded PID is dead, or the lock is older than 10 minutes
+LOCK_BREAKS: list[dict[str, Any]] = []
 
 
 class PostRecordError(ValueError):
@@ -81,6 +82,78 @@ def read_posted(pack: str | os.PathLike[str]) -> dict[str, Any]:
     return {"schema": SCHEMA, "date": Path(pack).name, "posts": []}
 
 
+def pid_alive(pid: int) -> bool:
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        k32 = ctypes.windll.kernel32
+        handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return k32.GetLastError() == 5  # access denied: it exists
+        try:
+            code = ctypes.c_ulong()
+            if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return True
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _parse_lock(path: Path) -> dict[str, Any]:
+    raw = ""
+    try:
+        raw = path.read_text(encoding="utf-8-sig").strip()
+    except OSError:
+        return {}
+    if raw.startswith("{"):
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            data = None
+        if isinstance(data, dict):
+            return data
+    try:
+        return {"pid": int(raw), "when": ""}
+    except ValueError:
+        return {}
+
+
+def _lock_age_seconds(path: Path, rec: dict[str, Any], now: float | None = None) -> float:
+    now = time.time() if now is None else now
+    if rec.get("when"):
+        try:
+            return now - dt.datetime.fromisoformat(str(rec["when"]).replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            pass
+    try:
+        return now - path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def log_lock_break(path: Path, rec: dict[str, Any], reason: str) -> dict[str, Any]:
+    entry = {"path": str(path), "pid": rec.get("pid"), "when": rec.get("when") or None,
+             "reason": reason, "at": _now().isoformat(timespec="seconds")}
+    LOCK_BREAKS.append(entry)
+    print(f"POSTED_LOCK_BROKEN:pid={rec.get('pid')}:reason={reason}:path={path}", file=sys.stderr, flush=True)
+    return entry
+
+
 class _Lock:
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -91,15 +164,28 @@ class _Lock:
         while True:
             try:
                 self.fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(self.fd, str(os.getpid()).encode())
+                payload = json.dumps({"pid": os.getpid(), "when": _now().isoformat(timespec="seconds")})
+                os.write(self.fd, payload.encode("utf-8"))
                 return self
             except FileExistsError:
+                rec = _parse_lock(self.path)
+                reason = None
+                pid = rec.get("pid")
                 try:
-                    if time.time() - self.path.stat().st_mtime > LOCK_STALE_SECONDS:
+                    age = _lock_age_seconds(self.path, rec)
+                except OSError:
+                    age = 0.0
+                if pid is not None and not pid_alive(pid):
+                    reason = "DEAD_PID"
+                elif age > LOCK_STALE_SECONDS:
+                    reason = "STALE"
+                if reason:
+                    log_lock_break(self.path, rec, reason)
+                    try:
                         self.path.unlink()
                         continue
-                except OSError:
-                    continue
+                    except OSError:
+                        pass
                 if time.monotonic() > deadline:
                     raise PostRecordError("POSTED_LOCK_BUSY")
                 time.sleep(0.05)

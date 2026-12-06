@@ -28,7 +28,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-from tools.daily_pack_build import CLIP_SIDECAR_SUFFIX, read_approval, sha256_file, validate_pack
+from tools.daily_pack_build import CLIP_SIDECAR_SUFFIX, postable_items, read_approval, sha256_file, validate_pack
 from tools.media_validity import MIN_SOCIAL_VIDEO_SECONDS
 from tools.rejected_clip_shas import is_rejected_clip_sha, rejected_clip_reason
 
@@ -68,6 +68,8 @@ EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_INCOMPLETE = 3
 REEL_INCOMPLETE = "REEL_INCOMPLETE"
+REEL_PROVENANCE_MISSING = "REEL_PROVENANCE_MISSING"
+REEL_RESULT_NAME = "reel-result.json"
 
 
 class ReelError(Exception):
@@ -265,7 +267,8 @@ def _workflow_novel_matches(workflow: str, novel: str) -> bool:
     return f"-{novel}-" in f"-{head}-"
 
 
-def _replaced_clip_sidecar_ok(clip: Path, sha: str, novel: str | None) -> bool:
+def _replaced_clip_sidecar_fields_ok(clip: Path, sha: str, novel: str | None) -> bool:
+    """The sidecar claims this exact file, wan_22, SOCIAL_READY, and (when given) this novel. Not enough on its own."""
     side = clip.with_name(clip.name + CLIP_SIDECAR_SUFFIX)
     try:
         data = json.loads(side.read_text(encoding="utf-8-sig"))
@@ -283,17 +286,34 @@ def _replaced_clip_sidecar_ok(clip: Path, sha: str, novel: str | None) -> bool:
     return not novel or _workflow_novel_matches(workflow, novel)
 
 
-def wan_provenance_problems(media: Path, clip: Path, novel: str | None = None) -> list[str]:
+def _item_review_matches_clip(item: Mapping[str, Any] | None, sha: str) -> bool:
+    """A replaced clip is only trusted when the item is REVIEWED and reviewed_sha256 equals the file's actual SHA."""
+    if not isinstance(item, Mapping):
+        return False
+    state = str(item.get("review_state") or "").strip().upper()
+    reviewed = str(item.get("reviewed_sha256") or "").strip().lower()
+    return state == "REVIEWED" and bool(reviewed) and bool(sha) and reviewed == str(sha).lower()
+
+
+def _replaced_clip_sidecar_ok(clip: Path, sha: str, novel: str | None, item: Mapping[str, Any] | None = None) -> bool:
+    """Sidecar fields plus a SHA-bound REVIEWED item. The sidecar alone is never enough (a forged .clip.json must not pass)."""
+    return _replaced_clip_sidecar_fields_ok(clip, sha, novel) and _item_review_matches_clip(item, sha)
+
+
+def wan_provenance_problems(media: Path, clip: Path, novel: str | None = None,
+                            item: Mapping[str, Any] | None = None) -> list[str]:
     """Trace the pack clip to a SOCIAL_READY wan_22 media record and a READY wan_22 I2V job. [] when it checks out."""
     store = Path(media) / WAN_BACKEND
     sha = _sha256(clip).lower()
     records = [r for r in _load_json_dir(store / "media_records")
                if sha in {str(r.get("presented_video_sha256") or "").lower(), str(r.get("asset_sha256") or "").lower()}]
     if not records:
-        # A clip swapped in by `daily_pack_build --replace-item` has no wan_22 store records inside this pack. Its sha-bound
-        # <clip>.clip.json (checked at replace time) is the provenance, and the item must still pass its SHA-bound review.
-        if _replaced_clip_sidecar_ok(clip, sha, novel):
+        # A clip swapped in by `daily_pack_build --replace-item` has no wan_22 store records inside this pack. A matching
+        # <clip>.clip.json is not enough: the item must be REVIEWED with reviewed_sha256 equal to this file's sha.
+        if _replaced_clip_sidecar_ok(clip, sha, novel, item):
             return []
+        if _replaced_clip_sidecar_fields_ok(clip, sha, novel) and not _item_review_matches_clip(item, sha):
+            return ["REPLACED_CLIP_NOT_REVIEWED"]
         return ["WAN_PROVENANCE_MISSING"]
     if novel:
         own = [r for r in records if _workflow_novel_matches(str(r.get("workflow_id") or ""), novel)]
@@ -423,7 +443,7 @@ def collect_reel_inputs(pack: Path, novels: Sequence[str], *,
                 issues.append(f"REJECTED_CLIP_SHA:{clip.name}:{rejected_clip_reason(clip_sha)}")
             if _looks_like_svd(blob):
                 issues.append("NOT_WAN:SVD_SIDECAR")
-            issues += wan_provenance_problems(media, clip, novel)
+            issues += wan_provenance_problems(media, clip, novel, item=item)
             try:
                 seconds = duration_fn(clip)
             except ReelError:
@@ -443,6 +463,7 @@ def collect_reel_inputs(pack: Path, novels: Sequence[str], *,
                 "still": still,
                 "tiktok_png": vertical,
                 "clip_seconds": float(seconds),
+                "clip_sha256": clip_sha,
             })
     if problems:
         raise ReelIncomplete(problems, wanted)
@@ -780,11 +801,85 @@ def build_reel(pack: Path, out: Path, work: Path, *,
         "duration_s": report["duration"],
         "approved": bool(inputs.get("approval")),
         "check": report,
+        "sources": [
+            {"item_id": it.get("item_id"), "date": date.isoformat(), "sha256": it.get("clip_sha256") or _sha256(it["clip"]),
+             "novel": it.get("novel"), "clip": str(it["clip"]), "pack": str(pack)}
+            for it in inputs["items"]
+        ],
     }
-    (work / "reel-result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    (work / REEL_RESULT_NAME).write_text(json.dumps(result, indent=2), encoding="utf-8")
     if not report["ok"]:
         raise ReelError("REEL_INVALID:" + ",".join(report["reasons"]))
     return result
+
+
+def find_reel_result(reel_dir: Path) -> Path | None:
+    reel_dir = Path(reel_dir)
+    for cand in (reel_dir / REEL_RESULT_NAME, reel_dir / "work" / REEL_RESULT_NAME):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def check_reel_postable(reel_dir: str | Path) -> dict[str, Any]:
+    """Re-check a built reel against the rejected list and the current item review state.
+
+    Looks for reel-result.json in ``reel_dir`` or ``reel_dir/work``. Fails closed with
+    ``REEL_PROVENANCE_MISSING`` when that file is absent, unreadable, or has no ``sources``
+    (item id, pack date, clip sha256). Each recorded source SHA is checked against
+    tools/rejected_clip_shas.py and against the live pack item's current review / postable state.
+    Returns ``{"postable": bool, "reasons": [...], "sources": [...], "result": path|None}``.
+    """
+    reel_dir = Path(reel_dir)
+    empty = {"postable": False, "reasons": [REEL_PROVENANCE_MISSING], "sources": [], "result": None}
+    path = find_reel_result(reel_dir)
+    if path is None:
+        return empty
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        return {**empty, "result": str(path)}
+    sources = data.get("sources") if isinstance(data, dict) else None
+    if not isinstance(sources, list) or not sources:
+        return {**empty, "result": str(path)}
+    pack_default = Path(data.get("pack") or "")
+    date_default = str(data.get("date") or "")
+    reasons: list[str] = []
+    checked: list[dict[str, Any]] = []
+    for src in sources:
+        if not isinstance(src, dict):
+            reasons.append(REEL_PROVENANCE_MISSING)
+            checked.append({"reasons": [REEL_PROVENANCE_MISSING]})
+            continue
+        item_id = str(src.get("item_id") or src.get("item") or "")
+        sha = str(src.get("sha256") or "").strip().lower()
+        src_pack = Path(src.get("pack") or pack_default)
+        src_date = str(src.get("date") or date_default)
+        entry: dict[str, Any] = {"item_id": item_id, "date": src_date, "sha256": sha, "pack": str(src_pack), "reasons": []}
+        if not item_id or not sha:
+            entry["reasons"].append(REEL_PROVENANCE_MISSING)
+        elif is_rejected_clip_sha(sha):
+            entry["reasons"].append(f"REJECTED_CLIP_SHA:{item_id}:{sha}:{rejected_clip_reason(sha)}")
+        if not src_pack.is_dir():
+            entry["reasons"].append(f"PACK_MISSING:{src_pack}")
+        elif item_id and sha:
+            check = validate_pack(src_pack)
+            status = (check.get("itemStatus") or {}).get(item_id) or {}
+            if item_id not in (check.get("postableItems") or postable_items(src_pack)):
+                entry["reasons"].extend(status.get("reasons") or ["ITEM_NOT_POSTABLE"])
+            # the live clip must still be the SHA this reel was built from
+            from tools.daily_pack_build import _manifest_media, _read_json, clip_rels
+            manifest = _read_json(src_pack / "manifest.json") or {}
+            item = next((it for it in (manifest.get("items") or []) if isinstance(it, dict) and str(it.get("id")) == item_id), None)
+            live_rels = clip_rels(item) if item else []
+            live_sha = ""
+            if live_rels and (src_pack / live_rels[0]).is_file():
+                live_sha = sha256_file(src_pack / live_rels[0]).lower()
+            if not live_sha or live_sha != sha:
+                entry["reasons"].append(f"REEL_SOURCE_SHA_MISMATCH:{item_id}:recorded={sha or 'EMPTY'}:live={live_sha or 'EMPTY'}")
+        reasons.extend(entry["reasons"])
+        checked.append(entry)
+    return {"postable": not reasons, "reasons": reasons, "sources": checked, "result": str(path)}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -802,17 +897,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--min-seconds", type=float, default=MIN_SECONDS)
     parser.add_argument("--max-seconds", type=float, default=MAX_SECONDS)
     parser.add_argument("--check", metavar="MP4", help="run the length/encode check on an existing reel and exit")
+    parser.add_argument("--check-postable", metavar="REEL_DIR",
+                        help="re-check a built reel's recorded source SHAs (reel-result.json); fail closed if sources are missing")
     parser.add_argument("--ffmpeg", default=None)
     parser.add_argument("--ffprobe", default=None)
     args = parser.parse_args(argv)
     try:
+        if args.check_postable:
+            report = check_reel_postable(args.check_postable)
+            print(json.dumps(report, indent=2))
+            if not report.get("postable"):
+                print("NOT postable: " + ",".join(report.get("reasons") or [REEL_PROVENANCE_MISSING]), file=sys.stderr)
+            return EXIT_OK if report.get("postable") else EXIT_FAILED
         if args.check:
             report = check_reel(Path(args.check), ffmpeg=args.ffmpeg, ffprobe=args.ffprobe,
                                 min_seconds=args.min_seconds, max_seconds=args.max_seconds)
             print(json.dumps(report, indent=2))
             return EXIT_OK if report["ok"] else EXIT_FAILED
         if not (args.pack and args.out and args.work):
-            parser.error("give --pack, --out and --work (or --check)")
+            parser.error("give --pack, --out and --work (or --check / --check-postable)")
         novels = [p.strip() for p in args.novels.split(",") if p.strip()] if args.novels else None
         result = build_reel(
             Path(args.pack), Path(args.out), Path(args.work),

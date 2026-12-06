@@ -115,4 +115,80 @@ def test_replaced_clip_provenance_comes_from_its_sha_bound_sidecar(tmp_path):
         with pytest.raises(reel.ReelIncomplete):
             collect(pack)
     clip_sidecar(pack, "HP")
+    # a well-formed sidecar alone is never enough (this is also the forged-.clip.json case)
+    with pytest.raises(reel.ReelIncomplete) as info:
+        collect(pack)
+    assert "REPLACED_CLIP_NOT_REVIEWED" in info.value.problems["HP"]
+    clip_sha = sha(pack / "media" / "HP-tiktok.mp4")
+    edit_manifest(pack, lambda m: tiktok(m, "HP").update(review_state="REVIEWED", reviewed_sha256=clip_sha))
     assert len(collect(pack)["items"]) == 4
+
+
+def test_forged_clip_json_is_rejected_even_when_fields_look_valid(tmp_path):
+    """A crafted .clip.json must not satisfy wan provenance without a SHA-bound REVIEWED item."""
+    pack = write_reel_pack(tmp_path / "2026-12-09", approve=True, no_wan_record="EN")
+    clip = pack / "media" / "EN-tiktok.mp4"
+    clip_sidecar(pack, "EN", asset_sha256=sha(clip), backend="wan_22", outcome="SOCIAL_READY",
+                 workflow_id="rerender-2026-12-09-EN")
+    with pytest.raises(reel.ReelIncomplete) as info:
+        collect(pack)
+    assert "REPLACED_CLIP_NOT_REVIEWED" in info.value.problems["EN"]
+    edit_manifest(pack, lambda m: tiktok(m, "EN").update(review_state="REVIEWED", reviewed_sha256=""))
+    with pytest.raises(reel.ReelIncomplete) as info:
+        collect(pack)
+    assert "REPLACED_CLIP_NOT_REVIEWED" in info.value.problems["EN"]
+    edit_manifest(pack, lambda m: tiktok(m, "EN").update(review_state="REVIEWED", reviewed_sha256="ab" * 32))
+    with pytest.raises(reel.ReelIncomplete) as info:
+        collect(pack)
+    assert "REPLACED_CLIP_NOT_REVIEWED" in info.value.problems["EN"]
+    edit_manifest(pack, lambda m: tiktok(m, "EN").update(review_state="NEEDS_REVIEW", reviewed_sha256=sha(clip)))
+    with pytest.raises(reel.ReelIncomplete) as info:
+        collect(pack)
+    assert "REPLACED_CLIP_NOT_REVIEWED" in info.value.problems["EN"]
+    assert any(r.startswith("NEEDS_REVIEW:EN-tiktok") for r in info.value.problems["EN"])
+
+
+def test_check_reel_postable_fails_closed_without_sources(tmp_path):
+    work = tmp_path / "reel" / "work"
+    work.mkdir(parents=True)
+    (work / "reel-result.json").write_text(json.dumps({
+        "ok": True, "date": "2026-12-07", "pack": str(tmp_path / "2026-12-07"), "novels": ["EN", "HP", "HA", "SF"],
+    }))
+    report = reel.check_reel_postable(tmp_path / "reel")
+    assert report["postable"] is False
+    assert reel.REEL_PROVENANCE_MISSING in report["reasons"]
+    assert reel.check_reel_postable(tmp_path / "missing")["reasons"] == [reel.REEL_PROVENANCE_MISSING]
+
+
+def test_check_reel_postable_rechecks_rejected_sha_and_review_state(tmp_path, monkeypatch):
+    pack = write_reel_pack(tmp_path / "2026-12-07", approve=True)
+    inputs = collect(pack)
+    sources = [{"item_id": it["item_id"], "date": "2026-12-07", "sha256": it["clip_sha256"],
+                "novel": it["novel"], "clip": str(it["clip"]), "pack": str(pack)} for it in inputs["items"]]
+    work = tmp_path / "scratch" / "work"
+    work.mkdir(parents=True)
+    (work / "reel-result.json").write_text(json.dumps({"ok": True, "date": "2026-12-07", "pack": str(pack), "sources": sources}))
+    ok = reel.check_reel_postable(tmp_path / "scratch")
+    assert ok["postable"] is True and ok["reasons"] == []
+    monkeypatch.setattr(rcs, "REJECTED_CLIP_SHAS", frozenset({sources[1]["sha256"]}))
+    bad = reel.check_reel_postable(tmp_path / "scratch")
+    assert bad["postable"] is False
+    assert any(r.startswith("REJECTED_CLIP_SHA:HP-tiktok") for r in bad["reasons"])
+    monkeypatch.undo()
+    edit_manifest(pack, lambda m: tiktok(m, "HA").update(review_state="NEEDS_REVIEW"))
+    pending = reel.check_reel_postable(tmp_path / "scratch")
+    assert pending["postable"] is False
+    assert any(r.startswith("NEEDS_REVIEW:HA-tiktok") for r in pending["reasons"])
+    edit_manifest(pack, lambda m: tiktok(m, "HA").pop("review_state", None))
+    (pack / "media" / "HA-tiktok.mp4").write_bytes(b"not-the-original-clip-bytes")
+    swapped = reel.check_reel_postable(tmp_path / "scratch")
+    assert swapped["postable"] is False
+    assert any(r.startswith("REEL_SOURCE_SHA_MISMATCH:HA-tiktok") for r in swapped["reasons"])
+
+
+def test_collect_records_clip_sha_for_reel_result(tmp_path):
+    pack = write_reel_pack(tmp_path / "2026-12-07")
+    inputs = collect(pack)
+    assert [it["item_id"] for it in inputs["items"]] == ["EN-tiktok", "HP-tiktok", "HA-tiktok", "SF-tiktok"]
+    for it in inputs["items"]:
+        assert it["clip_sha256"] == sha(it["clip"]) and len(it["clip_sha256"]) == 64

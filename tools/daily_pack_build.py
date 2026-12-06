@@ -38,6 +38,16 @@ expected run, dates still missing in the window, missed-run markers, approved pa
     python daily_pack_build.py --unapprove 2026-12-08
     python daily_pack_build.py --replace-item 2026-12-08 --item EN-tiktok --from new/EN-tiktok.mp4 --by Research   # clip: stays approved
     python daily_pack_build.py --review 2026-12-08 --item EN-tiktok --by Social                 # SHA-bound review, then re-seals
+
+Posting must use the machine-readable hold, not pack ``ok``::
+
+    from tools.daily_pack_build import postable_items
+    postable_items("C:/Users/David/Documents/Automation tool/daily-social/2026-12-08")
+
+``validate_pack`` returns per-item ``postable`` (bool) and ``postableItems`` (the ids a poster may post). A rejected clip,
+a NEEDS_REVIEW item, a reviewed-SHA mismatch, a missing file, or a blocked item has postable false; pack ``ok`` is unchanged
+so stills in the same pack still post. ``--status`` copies ``postableItems`` (per date). ``--by`` on a review is an audit
+trail only (OS user and hostname are recorded beside the name; the name is not authenticated).
     python daily_pack_build.py --status                      # refresh the status file only
     python daily_pack_build.py --next 5 --dry-run            # plan only, nothing written
 """
@@ -45,10 +55,12 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import getpass
 import hashlib
 import json
 import os
 import re
+import socket
 import shutil
 import subprocess
 import sys
@@ -419,12 +431,16 @@ def clip_needs_review(pack_dir: Path, label: str, item: Mapping[str, Any],
     rels = clip_rels(item)
     out: list[dict[str, Any]] = []
     if not rels:
-        return [{"id": label, "media": "", "sha256": "", "verdict": "NEEDS_REVIEW"}] if state == REVIEW_STATE_NEEDS_REVIEW else []
+        # REVIEWED with no clip is also a fail-closed pending review (nothing to bind a SHA to).
+        return [{"id": label, "media": "", "sha256": "", "verdict": "NEEDS_REVIEW"}]
     reviewed_sha = str(item.get("reviewed_sha256") or "").strip().lower()
     for rel in rels:
         path = Path(pack_dir) / rel
         sha = sha256_file(path) if path.is_file() else ""
-        if state == REVIEW_STATE_REVIEWED and (not reviewed_sha or sha.lower() == reviewed_sha):
+        if state == REVIEW_STATE_REVIEWED:
+            # Fail closed: an empty or missing reviewed_sha256 never counts as a review.
+            if not reviewed_sha or not sha or sha.lower() != reviewed_sha:
+                out.append({"id": label, "media": rel, "sha256": sha, "verdict": "NEEDS_REVIEW"})
             continue
         if sha and (pack_approval_clears_identity(approval, label, sha) or item_review_clears(Path(pack_dir), label, sha)):
             continue
@@ -435,8 +451,9 @@ def clip_needs_review(pack_dir: Path, label: str, item: Mapping[str, Any],
 def item_level_report(pack_dir: Path, items: Sequence[Any], approval: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Per-item status that never changes the pack-level ``ok``: rejected clip SHAs and clips awaiting a SHA-bound review.
 
-    ``itemStatus[id] = {"ok": bool, "reasons": [...]}``; ``blockedItems`` lists the ids of items that are not ok because of a
-    rejected SHA or a pending review (what Social must not post).
+    ``itemStatus[id] = {"ok", "postable", "reasons"}``. ``blockedItems`` are rejected or pending-review ids.
+    ``postable`` is false for a rejected SHA, NEEDS_REVIEW, a reviewed-SHA mismatch, a missing file, a blocked item,
+    or an item that is not ready / is held. ``postableItems`` is the ids a posting path may post. None of this changes pack ``ok``.
     """
     pack_dir = Path(pack_dir)
     status: dict[str, dict[str, Any]] = {}
@@ -459,6 +476,10 @@ def item_level_report(pack_dir: Path, items: Sequence[Any], approval: Mapping[st
             reasons.append(f"ITEM_NOT_READY:{label}:{item.get('status')}")
         if item.get("hold_reason"):
             reasons.append(f"ITEM_HELD:{label}:{item.get('hold_reason')}")
+        for rel in _manifest_media(item):
+            path = pack_dir / rel
+            if not path.is_file() or path.stat().st_size <= 0:
+                reasons.append(f"MEDIA_MISSING:{label}:{rel}")
         for rel in clip_rels(item):
             sha = sha_of(rel)
             if sha and is_rejected_clip_sha(sha):
@@ -467,9 +488,46 @@ def item_level_report(pack_dir: Path, items: Sequence[Any], approval: Mapping[st
         for rec in clip_needs_review(pack_dir, label, item, approval):
             needs.append(rec)
             reasons.append(f"NEEDS_REVIEW:{label}:{rec['media']}")
-        status[label] = {"ok": not reasons, "reasons": reasons}
+        blocked_here = any(r.startswith(("REJECTED_CLIP_SHA:", "NEEDS_REVIEW:")) for r in reasons)
+        postable = not reasons
+        status[label] = {"ok": not reasons, "postable": postable, "reasons": reasons, "blocked": blocked_here}
     blocked = sorted({r["id"] for r in rejected} | {r["id"] for r in needs})
-    return {"itemStatus": status, "rejectedItems": rejected, "needsReviewItems": needs, "blockedItems": blocked}
+    postable_ids = [label for label, rec in status.items() if rec.get("postable")]
+    return {"itemStatus": status, "rejectedItems": rejected, "needsReviewItems": needs,
+            "blockedItems": blocked, "postableItems": postable_ids}
+
+
+def postable_items(pack_dir: str | os.PathLike[str],
+                   probe_duration: Callable[[Path], float | None] | None = None) -> list[str]:
+    """Item ids that any posting path may post, in manifest order.
+
+    This is the machine-readable hold. Call it (or read ``validate_pack(...).get("postableItems")``) instead of using pack
+    ``ok`` or ``classify_pack``. A pack can be ``ok`` / approved while some clips are not postable (rejected SHA,
+    NEEDS_REVIEW, a reviewed-SHA mismatch, a missing file). Stills in the same pack stay listed when they are ready.
+
+    Returns an empty list when the pack or manifest is missing (fail closed). Does not write anything.
+    """
+    pack_dir = Path(pack_dir)
+    if not pack_dir.is_dir():
+        return []
+    return list(validate_pack(pack_dir, probe_duration).get("postableItems") or [])
+
+
+def review_audit_fields(by: str) -> dict[str, Any]:
+    """OS user and hostname recorded beside ``--by``. Audit trail only, not authentication.
+
+    Anyone who can run ``--review`` / ``--approve --by NAME`` is recorded as NAME plus the process OS user and host.
+    The name is not verified. ``by_authenticated`` is always False.
+    """
+    try:
+        user = getpass.getuser()
+    except Exception:
+        user = ""
+    try:
+        host = socket.gethostname()
+    except Exception:
+        host = ""
+    return {"by": str(by), "by_os_user": str(user), "by_host": str(host), "by_authenticated": False}
 
 
 def clip_sidecar_path(clip: Path) -> Path:
@@ -517,8 +575,8 @@ def validate_pack(pack_dir: Path, probe_duration: Callable[[Path], float | None]
                   strict_rejected: bool = False) -> dict[str, Any]:
     """Return {"ok": bool, "reasons": [...], "identityOnly": bool, ...}. Fails closed on anything unreadable.
 
-    Item-level fields (they never change ``ok``): ``itemStatus`` {id: {ok, reasons}}, ``rejectedItems`` (a clip whose sha is in
-    tools/rejected_clip_shas.py), ``needsReviewItems`` (a replaced clip awaiting a SHA-bound review) and ``blockedItems``.
+    Item-level fields (they never change ``ok``): ``itemStatus`` {id: {ok, postable, reasons}}, ``rejectedItems``,
+    ``needsReviewItems``, ``blockedItems`` and ``postableItems`` (the ids a posting path may post; see ``postable_items``).
     With ``strict_rejected`` a rejected clip also fails the whole pack (used for builds and new approvals, never for status).
 
     When check_identity is true (the default), a still whose identity verdict is not a pass
@@ -531,7 +589,7 @@ def validate_pack(pack_dir: Path, probe_duration: Callable[[Path], float | None]
     manifest = _read_json(pack_dir / "manifest.json")
     if not isinstance(manifest, dict):
         return {"ok": False, "reasons": ["MANIFEST_MISSING_OR_UNREADABLE"], "items": 0, "itemStatus": {},
-                "rejectedItems": [], "needsReviewItems": [], "blockedItems": []}
+                "rejectedItems": [], "needsReviewItems": [], "blockedItems": [], "postableItems": []}
     if str(manifest.get("status")) != "ready":
         reasons.append(f"MANIFEST_STATUS:{manifest.get('status')}")
     summary = manifest.get("summary") if isinstance(manifest.get("summary"), dict) else {}
@@ -1243,6 +1301,15 @@ class PackBuilder:
             out[date] = flagged
         return out
 
+    def postable_items_by_date(self, window: Sequence[str]) -> dict[str, list[str]]:
+        """Per date, the item ids a posting path may post (same helper as postable_items). Missing packs are omitted."""
+        out: dict[str, list[str]] = {}
+        for date in window:
+            pack = self.social / date
+            if pack.is_dir():
+                out[date] = postable_items(pack, self.probe)
+        return out
+
     def item_flags(self, window: Sequence[str]) -> dict[str, dict[str, list[str]]]:
         """Per date: ids of items with a rejected clip sha or a clip awaiting review. Item-level only; pack status is unchanged."""
         out: dict[str, dict[str, list[str]]] = {}
@@ -1296,6 +1363,7 @@ class PackBuilder:
         status["needsReviewDates"] = self.needs_review_dates(window)
         status["needsReviewItems"] = self.needs_review_items(window)
         status["itemFlags"] = self.item_flags(window)
+        status["postableItems"] = self.postable_items_by_date(window)
         _write_json(self.status_path, status)
         return status
 
@@ -1336,8 +1404,9 @@ class PackBuilder:
                 sha = sha256_file(path) if path.is_file() else ""
                 files.append({"media": rel, "sha256": sha})
             primary = files[0] if files else {"media": "", "sha256": ""}
-            rec = {"id": item_id, "by": by, "when": when, "verdict": verdict,
-                   "sha256": primary["sha256"], "media": primary["media"], "files": files, "date": date}
+            rec = {"id": item_id, "when": when, "verdict": verdict,
+                   "sha256": primary["sha256"], "media": primary["media"], "files": files, "date": date,
+                   **review_audit_fields(by)}
             write_item_review(pack, rec)
             recorded.append(rec)
             if passing and item_id in flagged_ids:
