@@ -71,7 +71,7 @@ class ProductionI2VPort:
         env = self.environ if self.environ is not None else os.environ
         return reg.get_i2v_backend(env)
 
-    def generate_video(self, still: ApprovedStillRef, *, seed: int, workflow_id: str) -> Any:
+    def generate_video(self, still: ApprovedStillRef, *, seed: int, workflow_id: str, force: bool = False) -> Any:
         backend_id = self.resolve_backend()
         image_bytes = None
         if still.image_path and Path(still.image_path).is_file():
@@ -97,6 +97,7 @@ class ProductionI2VPort:
             seed=seed,
             settings=self.settings_factory(backend_id),
             workflow_id=workflow_id,
+            force=force,
         )
         sha = _field(result, "video_sha256")
         if sha:
@@ -140,7 +141,7 @@ class PresentationAdapterPort:
     target_width: int = pa.DEFAULT_SOCIAL_WIDTH
     target_height: int = pa.DEFAULT_SOCIAL_HEIGHT
 
-    def present_video(self, raw_video_path: str, video_sha256: str, source_image_sha256: str, *, workflow_id: str) -> Any:
+    def present_video(self, raw_video_path: str, video_sha256: str, source_image_sha256: str, *, workflow_id: str, force: bool = False) -> Any:
         i2v_result = self.i2v_port.result_for(video_sha256) if self.i2v_port else None
         clip = clip_ref_from_i2v_result(raw_video_path, video_sha256, source_image_sha256, i2v_result)
         return self.adapter.present_video(
@@ -148,6 +149,7 @@ class PresentationAdapterPort:
             workflow_id=workflow_id,
             target_width=self.target_width,
             target_height=self.target_height,
+            force=force,
         )
 
 

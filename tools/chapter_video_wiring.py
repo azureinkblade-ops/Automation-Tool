@@ -900,6 +900,7 @@ def _produce_chapter_clip_inner(
     probe: Callable[[Path], Any] = probe_presented_video,
     queue_probe: QueueProbe = default_queue_probe,
     sleep: Callable[[float], Any] = time.sleep,
+    force: bool = False,
     _state: Optional[Dict[str, Any]] = None,
 ) -> ChapterClipResult:
     """The clip step itself (no deadline); ``produce_chapter_clip`` runs it under the overall deadline."""
@@ -997,6 +998,7 @@ def _produce_chapter_clip_inner(
                 ),
                 workflow_id=wf,
                 seed=int(seed),
+                force=force,
             )
         except Exception as exc:  # noqa: BLE001 - one backend failing must not skip the fallback
             from tools.wan_clip_profile import HOLD_INTENT_MISSING, IntentMissingError
@@ -1022,6 +1024,17 @@ def _produce_chapter_clip_inner(
                                      f"expected={guard.expected}")
                 return None, attempt
             if verdict.ok:
+                from tools.rejected_clip_shas import HOLD_REJECTED_CLIP_SHA, is_rejected_clip_sha
+                asset_sha = rd.get("asset_sha256") or _sha256_file(Path(asset))
+                if is_rejected_clip_sha(asset_sha, rd.get("presented_video_sha256"), rd.get("raw_video_sha256")):
+                    hold = ChapterClipResult(
+                        outcome=MEDIA_HOLD,
+                        hold_reason=f"VIDEO_REQUIRED_MISSING:{HOLD_REJECTED_CLIP_SHA}:{asset_sha}",
+                        **base,
+                    )
+                    attempt["outcome"] = MEDIA_HOLD
+                    attempt["reason"] = HOLD_REJECTED_CLIP_SHA
+                    return hold, attempt
                 info = verdict.probe
                 return ChapterClipResult(
                     outcome=SOCIAL_READY,
@@ -1155,6 +1168,7 @@ def produce_chapter_clip(
     queue_probe: QueueProbe = default_queue_probe,
     sleep: Callable[[float], Any] = time.sleep,
     step_timeout_s: Optional[float] = None,
+    force: bool = False,
 ) -> ChapterClipResult:
     """Wan -> SVD -> MEDIA_HOLD for one approved still. Never raises; never returns a still/old clip.
 
@@ -1191,6 +1205,7 @@ def produce_chapter_clip(
                 probe=probe,
                 queue_probe=queue_probe,
                 sleep=sleep,
+                force=force,
                 _state=state,
             )
         except BaseException as exc:  # noqa: BLE001 - never raises to the caller

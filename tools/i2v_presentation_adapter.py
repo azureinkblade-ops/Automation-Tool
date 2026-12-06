@@ -42,6 +42,7 @@ class PresentationState(str, Enum):
     TRANSFORMING = "TRANSFORMING"
     READY = "READY"
     FAILED = "FAILED"
+    SUPERSEDED = "SUPERSEDED"
 
 
 class PresentationValidation(str, Enum):
@@ -169,6 +170,8 @@ class PresentationJobRecord:
     result_video_sha256: Optional[str] = None
     transform_sha256: Optional[str] = None
     updated_at: float = field(default_factory=time.time)
+    superseded_reason: Optional[str] = None
+    superseded_at: Optional[str] = None
 
 
 class PresentationJobStore:
@@ -338,6 +341,7 @@ class I2VPresentationAdapter:
         workflow_id: Optional[str] = None,
         target_width: int = DEFAULT_SOCIAL_WIDTH,
         target_height: int = DEFAULT_SOCIAL_HEIGHT,
+        force: bool = False,
     ) -> PresentVideoResult:
         wf_id = workflow_id or str(uuid.uuid4())
         transform = compute_fit_inside_letterbox_9x16(
@@ -354,15 +358,21 @@ class I2VPresentationAdapter:
             transform_id=transform.transform_id,
         )
 
-        existing = self.store.get_by_idempotency(idem)
+        existing = None if force else self.store.get_by_idempotency(idem)
         if existing and existing.state == PresentationState.READY.value and existing.result:
-            if self.store.verify_ready_artifact(existing):
+            from tools.rejected_clip_shas import is_rejected_clip_sha
+            presented_sha = existing.result_video_sha256 or (existing.result or {}).get("presented_video_sha256")
+            source_sha = existing.source_video_sha256 or (existing.result or {}).get("source_video_sha256")
+            if is_rejected_clip_sha(presented_sha, source_sha, clip.video_sha256):
+                existing = None
+            elif self.store.verify_ready_artifact(existing):
                 reused = PresentVideoResult(**existing.result)
                 reused.reused_existing = True
                 return reused
-            existing.state = PresentationState.QUEUED.value
-            existing.failure_reason = "READY_ARTIFACT_HASH_MISMATCH"
-            self.store.save(existing)
+            else:
+                existing.state = PresentationState.QUEUED.value
+                existing.failure_reason = "READY_ARTIFACT_HASH_MISMATCH"
+                self.store.save(existing)
 
         job_id = existing.presentation_job_id if existing else str(uuid.uuid4())
         record = PresentationJobRecord(

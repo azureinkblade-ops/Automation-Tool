@@ -303,7 +303,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--log", default="", help="Optional launch log path; close/refuse entries are appended")
     parser.add_argument("--now", default="", help="Optional YYYY-MM-DD HH:MM:SS for the log timestamp")
     args = parser.parse_args(argv)
-    raw = sys.stdin.read()
+    if hasattr(sys.stdin, "buffer"):
+        raw = sys.stdin.buffer.read().decode("utf-8-sig")
+    else:
+        raw = sys.stdin.read()
+        if raw.startswith("\ufeff"):
+            raw = raw.lstrip("\ufeff")
     try:
         payload = json.loads(raw) if raw.strip() else {}
     except ValueError as exc:

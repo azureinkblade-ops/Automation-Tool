@@ -492,7 +492,7 @@ class CadenceClipAdapter:
         except Exception:
             return False
 
-    def __call__(self, still: Path, *, novel: str = "", chapter: int | None = None, **_kwargs: Any):
+    def __call__(self, still: Path, *, novel: str = "", chapter: int | None = None, force: bool = False, **_kwargs: Any):
         from tools.weekday_cadence_config import HOLD_CLIP_MISSING
         from tools.weekday_cadence_posts import ClipResult
 
@@ -504,7 +504,7 @@ class CadenceClipAdapter:
             key = self._cache_key(still, cfg)
         except OSError:
             key = ""
-        cached = self._cache.get(key) if key else None
+        cached = None if force else (self._cache.get(key) if key else None)
         if cached is not None and (cached.path is None or Path(cached.path).is_file()):
             from dataclasses import replace as _clip_replace
 
@@ -527,6 +527,7 @@ class CadenceClipAdapter:
                 source_character_id_or_na=character_id,
                 asset_role=asset_role,
                 cfg=cfg,
+                force=force,
             )
 
         self.renders += 1

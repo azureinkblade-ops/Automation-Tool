@@ -35,7 +35,7 @@ MEDIA_VALIDITY_PREFIX_FALLBACK = MEDIA_VALIDITY_PREFIX
 
 
 VIDEO_CREATES_IDENTITY_CANON = False
-PIPELINE_VERSION = "media_pipeline_v1"
+PIPELINE_VERSION = "media_pipeline_v2_prompt_profile"
 
 
 class PipelineState(str, Enum):
@@ -47,6 +47,7 @@ class PipelineState(str, Enum):
     STATIC_FALLBACK = "STATIC_FALLBACK"
     MEDIA_HOLD = "MEDIA_HOLD"
     FAILED = "FAILED"
+    SUPERSEDED = "SUPERSEDED"
 
 
 class PipelineOutcome(str, Enum):
@@ -91,6 +92,10 @@ class SocialMediaRecord:
     presentation_job_id: Optional[str] = None
     result: Optional[Dict[str, Any]] = None
     updated_at: float = field(default_factory=time.time)
+    prompt_profile: Optional[str] = None
+    prompt_hash: Optional[str] = None
+    superseded_reason: Optional[str] = None
+    superseded_at: Optional[str] = None
 
 
 class MediaRecordStore:
@@ -145,17 +150,22 @@ def compute_pipeline_idempotency_key(
     workflow_id: str,
     source_image_sha256: str,
     seed: int,
+    profile: str = "",
+    prompt_hash: str = "",
 ) -> str:
-    raw = f"{PIPELINE_VERSION}|{workflow_id}|still={source_image_sha256}|seed={seed}"
+    raw = (
+        f"{PIPELINE_VERSION}|{workflow_id}|still={source_image_sha256}|seed={seed}"
+        f"|profile={profile}|prompts={prompt_hash}"
+    )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 class I2VPort(Protocol):
-    def generate_video(self, still: ApprovedStillRef, *, seed: int, workflow_id: str) -> Any: ...
+    def generate_video(self, still: ApprovedStillRef, *, seed: int, workflow_id: str, force: bool = False) -> Any: ...
 
 
 class PresentationPort(Protocol):
-    def present_video(self, raw_video_path: str, video_sha256: str, source_image_sha256: str, *, workflow_id: str) -> Any: ...
+    def present_video(self, raw_video_path: str, video_sha256: str, source_image_sha256: str, *, workflow_id: str, force: bool = False) -> Any: ...
 
 
 @dataclass
@@ -213,6 +223,7 @@ class MediaPipeline:
         *,
         workflow_id: Optional[str] = None,
         seed: int = 0,
+        force: bool = False,
     ) -> PipelineResult:
         if not still.image_source_approved:
             raise ValueError("approved still required")
@@ -232,21 +243,54 @@ class MediaPipeline:
                 )
 
         wf_id = workflow_id or str(uuid.uuid4())
+        from tools.i2v_production_adapter import SourceImageRef, resolve_prompt_fingerprint
+        from tools.rejected_clip_shas import HOLD_REJECTED_CLIP_SHA, is_rejected_clip_sha
+        from tools import i2v_backend_registry as _reg
+        backend_id = _reg.get_i2v_backend()
+        src = SourceImageRef(
+            source_image_sha256=still.source_image_sha256,
+            image_generation_complete=True,
+            image_validation_complete=True,
+            image_source_approved=bool(still.image_source_approved),
+            source_width=int(still.source_width),
+            source_height=int(still.source_height),
+            source_character_intent=still.source_character_intent,
+            source_character_id_or_na=still.source_character_id_or_na,
+            asset_role=str(getattr(still, "asset_role", "") or ""),
+        )
+        _pos, _neg, prompt_profile, prompt_hash = resolve_prompt_fingerprint(src, None, backend_id)
         idem = compute_pipeline_idempotency_key(
             workflow_id=wf_id,
             source_image_sha256=still.source_image_sha256,
             seed=seed,
+            profile=prompt_profile,
+            prompt_hash=prompt_hash,
         )
 
-        existing = self.store.get(idem)
+        existing = None if force else self.store.get(idem)
         if existing and existing.state in {PipelineState.READY.value, PipelineState.STATIC_FALLBACK.value}:
-            if self.store.verify_ready_asset(existing) and existing.result:
+            rec_profile = existing.prompt_profile
+            rec_hash = existing.prompt_hash
+            if rec_profile is None and isinstance(existing.result, dict):
+                rec_profile = existing.result.get("prompt_profile") if "prompt_profile" in existing.result else None
+            if rec_hash is None and isinstance(existing.result, dict):
+                rec_hash = existing.result.get("prompt_hash") if "prompt_hash" in existing.result else None
+            rejected = is_rejected_clip_sha(
+                existing.asset_sha256,
+                existing.presented_video_sha256,
+                existing.raw_video_sha256,
+            )
+            fingerprint_ok = rec_profile is not None and bool(str(rec_hash or "").strip()) and str(rec_profile) == str(prompt_profile) and str(rec_hash).lower() == str(prompt_hash).lower()
+            if rejected or not fingerprint_ok:
+                existing = None
+            elif self.store.verify_ready_asset(existing) and existing.result:
                 reused = PipelineResult(**existing.result)
                 reused.reused_existing = True
                 return reused
-            existing.state = PipelineState.QUEUED.value
-            existing.failure_reason = "READY_ASSET_HASH_MISMATCH"
-            self.store.save(existing)
+            else:
+                existing.state = PipelineState.QUEUED.value
+                existing.failure_reason = "READY_ASSET_HASH_MISMATCH"
+                self.store.save(existing)
 
         record_id = existing.media_record_id if existing else str(uuid.uuid4())
         record = SocialMediaRecord(
@@ -257,6 +301,8 @@ class MediaPipeline:
             outcome=PipelineOutcome.FAILED.value,
             source_image_sha256=still.source_image_sha256,
             video_creates_identity_canon=VIDEO_CREATES_IDENTITY_CANON,
+            prompt_profile=prompt_profile,
+            prompt_hash=prompt_hash,
         )
         self.store.save(record)
 
@@ -270,7 +316,7 @@ class MediaPipeline:
         raw_sha = None
         i2v_job_id = None
         try:
-            i2v_result = self.i2v.generate_video(still, seed=seed, workflow_id=wf_id)
+            i2v_result = self.i2v.generate_video(still, seed=seed, workflow_id=wf_id, **({"force": True} if force else {}))
             status = getattr(i2v_result, "validation_status", None) or (i2v_result.get("validation_status") if isinstance(i2v_result, dict) else None)
             if status not in {"PASS", "PARTIAL", "VIDEO_REVIEW_REQUIRED"}:
                 raise RuntimeError(f"i2v_status={status}")
@@ -283,6 +329,8 @@ class MediaPipeline:
                 raise RuntimeError("i2v video file missing")
             if Path(raw_path).stat().st_size <= 0:
                 raise RuntimeError("i2v video file empty")
+            if is_rejected_clip_sha(raw_sha):
+                raise RuntimeError(f"{HOLD_REJECTED_CLIP_SHA}:{raw_sha}")
             record.raw_video_sha256 = raw_sha
             record.i2v_job_id = i2v_job_id
             self.store.save(record)
@@ -318,6 +366,7 @@ class MediaPipeline:
                         str(raw_sha),
                         still.source_image_sha256,
                         workflow_id=wf_id,
+                        **({"force": True} if force else {}),
                     )
                     p_status = getattr(pres, "validation_status", None) or (pres.get("validation_status") if isinstance(pres, dict) else None)
                     if p_status != "PASS":
@@ -344,6 +393,8 @@ class MediaPipeline:
             # Prefer rehash of file when present
             if Path(asset_path).is_file() and _sha256_file(Path(asset_path)) != asset_sha:
                 raise RuntimeError("presented asset hash mismatch")
+            if is_rejected_clip_sha(asset_sha, raw_sha):
+                raise RuntimeError(f"{HOLD_REJECTED_CLIP_SHA}:{asset_sha}")
             record.presented_video_sha256 = asset_sha
             record.presentation_job_id = pres_job
             record.asset_path = asset_path

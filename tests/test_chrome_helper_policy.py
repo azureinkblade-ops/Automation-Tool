@@ -258,3 +258,31 @@ def test_launch_script_parse_and_close_loop_renames_pid(tmp_path: Path):
     killed = [line.strip().lstrip("\ufeff") for line in kill_log.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
     assert "71432" in killed and "80001" in killed
     assert "111" not in killed
+
+
+def test_decide_stdin_accepts_utf8_bom(capsys, monkeypatch):
+    """PowerShell 5.1 may prefix stdin JSON with a UTF-8 BOM; that must not refuse as a parse error."""
+    import io
+    import json
+    import sys
+    from tools import chrome_helper_policy as policy
+
+    payload = {
+        "processes": [],
+        "pages": [],
+        "workerActive": False,
+        "workerCheckError": "",
+    }
+    raw = b"\xef\xbb\xbf" + json.dumps(payload).encode("utf-8")
+
+    class _Stdin:
+        def __init__(self, data: bytes) -> None:
+            self.buffer = io.BytesIO(data)
+
+    monkeypatch.setattr(sys, "stdin", _Stdin(raw))
+    rc = policy.main(["--decide"])
+    out = capsys.readouterr().out
+    decision = json.loads(out)
+    assert "stdin:" not in str(decision.get("workerCheckError") or "")
+    assert decision.get("allowClose") is False
+    assert rc == 2

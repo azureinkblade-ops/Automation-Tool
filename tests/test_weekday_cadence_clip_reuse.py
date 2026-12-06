@@ -37,6 +37,10 @@ def test_adapter_cache_hit_and_existing_clip_set_reused_existing(tmp_path: Path)
     from tools.weekday_cadence_stills import CadenceClipAdapter
 
     still = tmp_path / "a.png"; still.write_bytes(b"AAA"); clip = tmp_path / "c.mp4"; clip.write_bytes(b"v")
+    still.with_name(still.name + ".v2provenance.json").write_text(
+        '{"source_character_intent": "not_governed", "CHARACTER_ID": "n/a", "asset_role": "scenery"}',
+        encoding="utf-8",
+    )
     calls = []
 
     def produce(s, **kw):
@@ -51,6 +55,10 @@ def test_adapter_cache_hit_and_existing_clip_set_reused_existing(tmp_path: Path)
     assert adapter(still, novel="EN", chapter=1).reused_existing is True and first.reused_existing is False   # the stored result is not mutated
 
     other = tmp_path / "b.png"; other.write_bytes(b"BBB")
+    other.with_name(other.name + ".v2provenance.json").write_text(
+        '{"source_character_intent": "not_governed", "CHARACTER_ID": "n/a", "asset_role": "scenery"}',
+        encoding="utf-8",
+    )
     existing = CadenceClipAdapter(store_root=tmp_path, wait_ready=lambda: True, cfg=ChapterVideoConfig.from_env({}),
                                   produce=lambda s, **kw: SimpleNamespace(outcome="SOCIAL_READY", hold_reason=None, asset_path=clip,
                                                                           backend_used="wan_22", social_hold=False, frame_count=0,

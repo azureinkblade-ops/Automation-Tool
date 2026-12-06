@@ -1,0 +1,52 @@
+Research only — do not run these from a session that must not use the GPU.
+Each --run may start ComfyUI through produce_chapter_clip / start_comfyui_wan.bat.
+
+Social reviewed the locked 12/7-12/11 weekday clips on 2026-12-06 and rejected
+these seven for a figure or object walking into frame. Social is holding the
+clips in the 9:00 runs and posting the TikTok stills instead. Do not change
+that. Do not write into daily-social pack media or APPROVED.json.
+
+These commands re-render into:
+  C:\Users\David\Documents\Automation tool\output\chapter-video\rerender-social-review-2026-12-06\
+using the pack TikTok still and the pack manifest's structured depiction
+(not_governed -> static_scene). --force skips cache reuse so a rejected SHA
+cannot be served again. The new idempotency key also includes the resolved
+profile and the SHA256 of the final positive/negative prompts.
+
+After a successful --run, attach the new mp4 with:
+  .\.venv-gpu\Scripts\python.exe -m tools.daily_pack_build --replace-item <DATE> --item <NOVEL>-tiktok --from "<NEW_CLIP_MP4>" --by Research
+replace-item refuses an approved pack until --unapprove. A fresh SHA-bound
+review is required before posting; the new file has a new SHA.
+
+From the Automation Tool root, using the GPU venv:
+  cd "C:\Users\David\Documents\Automation tool"
+
+# 2026-12-07 SF-tiktok
+  .\.venv-gpu\Scripts\python.exe -m tools.rerender_pack_clip --date 2026-12-07 --novel SF --dry-run
+  .\.venv-gpu\Scripts\python.exe -m tools.rerender_pack_clip --date 2026-12-07 --novel SF --run --force
+
+# 2026-12-07 HP-tiktok
+  .\.venv-gpu\Scripts\python.exe -m tools.rerender_pack_clip --date 2026-12-07 --novel HP --dry-run
+  .\.venv-gpu\Scripts\python.exe -m tools.rerender_pack_clip --date 2026-12-07 --novel HP --run --force
+
+# 2026-12-08 HA-tiktok
+  .\.venv-gpu\Scripts\python.exe -m tools.rerender_pack_clip --date 2026-12-08 --novel HA --dry-run
+  .\.venv-gpu\Scripts\python.exe -m tools.rerender_pack_clip --date 2026-12-08 --novel HA --run --force
+
+# 2026-12-08 SF-tiktok
+  .\.venv-gpu\Scripts\python.exe -m tools.rerender_pack_clip --date 2026-12-08 --novel SF --dry-run
+  .\.venv-gpu\Scripts\python.exe -m tools.rerender_pack_clip --date 2026-12-08 --novel SF --run --force
+
+# 2026-12-10 HP-tiktok
+  .\.venv-gpu\Scripts\python.exe -m tools.rerender_pack_clip --date 2026-12-10 --novel HP --dry-run
+  .\.venv-gpu\Scripts\python.exe -m tools.rerender_pack_clip --date 2026-12-10 --novel HP --run --force
+
+# 2026-12-11 EN-tiktok
+  .\.venv-gpu\Scripts\python.exe -m tools.rerender_pack_clip --date 2026-12-11 --novel EN --dry-run
+  .\.venv-gpu\Scripts\python.exe -m tools.rerender_pack_clip --date 2026-12-11 --novel EN --run --force
+
+# 2026-12-11 SF-tiktok
+  .\.venv-gpu\Scripts\python.exe -m tools.rerender_pack_clip --date 2026-12-11 --novel SF --dry-run
+  .\.venv-gpu\Scripts\python.exe -m tools.rerender_pack_clip --date 2026-12-11 --novel SF --run --force
+
+Do not render more than one --run at a time (GPU / HeavyJobLimiter).

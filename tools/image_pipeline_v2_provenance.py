@@ -116,6 +116,71 @@ def _cleanup_to_record(cleanup: Any) -> Optional[Dict[str, Any]]:
     }
 
 
+
+def structured_intent_fields_from_image_intent(image_intent: Any) -> Dict[str, Any]:
+    """Map a structured ImageIntentRequest / dict to persist_v2_provenance kwargs.
+
+    Never reads a prompt, caption, or scene_text. Returns {} when there is no
+    structured evidence so the caller omits the fields rather than inventing them.
+    """
+    if image_intent is None:
+        return {}
+    data: Dict[str, Any]
+    if hasattr(image_intent, "to_dict") and callable(getattr(image_intent, "to_dict")):
+        data = dict(image_intent.to_dict())
+    elif isinstance(image_intent, dict):
+        data = dict(image_intent)
+    else:
+        data = {
+            "depicted_characters": getattr(image_intent, "depicted_characters", ()) or (),
+            "asset_role": getattr(image_intent, "asset_role", "") or getattr(image_intent, "requested_asset_type", "") or "",
+            "background_only": getattr(image_intent, "background_only", None),
+            "requested_asset_type": getattr(image_intent, "requested_asset_type", "") or "",
+            "scene_subject": getattr(image_intent, "scene_subject", "") or "",
+            "source_character_intent": getattr(image_intent, "source_character_intent", None),
+            "character_id": getattr(image_intent, "character_id", None),
+        }
+    depicted = data.get("depicted_characters") or data.get("character_ids") or ()
+    if isinstance(depicted, (str, bytes)):
+        depicted = [depicted]
+    depicted_list = [str(x).strip() for x in depicted if str(x or "").strip()]
+    role = str(data.get("asset_role") or data.get("requested_asset_type") or "").strip()
+    explicit_intent = data.get("source_character_intent")
+    if explicit_intent is None:
+        explicit_intent = data.get("intent")
+    character_id = data.get("character_id") or data.get("CHARACTER_ID") or data.get("source_character_id_or_na")
+    if character_id is None and depicted_list:
+        character_id = depicted_list[0]
+    intent = explicit_intent
+    if intent is None:
+        if depicted_list:
+            intent = "governed_depiction"
+        elif data.get("background_only") is True:
+            intent = "not_governed"
+        elif role:
+            intent = None  # role alone is still evidence; leave intent blank for classify
+        else:
+            intent = None
+    has_evidence = bool(
+        depicted_list or role or character_id or (explicit_intent is not None and str(explicit_intent).strip())
+        or data.get("background_only") is not None
+        or str(data.get("scene_subject") or "").strip()
+        or data.get("requested_asset_type")
+    )
+    if not has_evidence:
+        return {}
+    fields: Dict[str, Any] = {}
+    if intent is not None:
+        fields["source_character_intent"] = intent
+    if character_id is not None:
+        fields["character_id"] = character_id
+        fields["CHARACTER_ID"] = character_id
+    if role:
+        fields["asset_role"] = role
+    fields["depicted_characters"] = depicted_list
+    return fields
+
+
 def structured_intent_fields_from_job_context(
     result: Any = None,
     *,

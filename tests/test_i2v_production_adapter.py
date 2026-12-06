@@ -480,16 +480,15 @@ def test_crash_after_accept_does_not_double_submit(store):
     # Seed a crashed GENERATING job
     from tools.i2v_production_adapter import (
         VideoJobRecord,
-        compute_video_idempotency_key,
+        compute_video_idempotency_key_for_job,
         BACKEND_ID_SVD_XT_1_1,
         BACKEND_SETTINGS_VERSION,
     )
     src = _approved()
-    idem = compute_video_idempotency_key(
+    idem, *_ = compute_video_idempotency_key_for_job(
         workflow_id="wf-crash-ds",
-        source_image_sha256=src.source_image_sha256,
+        source_image=src,
         backend_id=BACKEND_ID_SVD_XT_1_1,
-        backend_settings_version=BACKEND_SETTINGS_VERSION,
         seed=7,
         motion_plan=None,
     )
@@ -516,16 +515,15 @@ def test_unreconciled_accepted_prompt_fails_closed(store):
     # no reconcile payload -> unknown fate
     from tools.i2v_production_adapter import (
         VideoJobRecord,
-        compute_video_idempotency_key,
+        compute_video_idempotency_key_for_job,
         BACKEND_ID_SVD_XT_1_1,
         BACKEND_SETTINGS_VERSION,
     )
     src = _approved()
-    idem = compute_video_idempotency_key(
+    idem, *_ = compute_video_idempotency_key_for_job(
         workflow_id="wf-crash-unk",
-        source_image_sha256=src.source_image_sha256,
+        source_image=src,
         backend_id=BACKEND_ID_SVD_XT_1_1,
-        backend_settings_version=BACKEND_SETTINGS_VERSION,
         seed=8,
         motion_plan=None,
     )

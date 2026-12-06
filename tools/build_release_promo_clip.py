@@ -21,6 +21,7 @@ ComfyUI on import or on --dry-run.
 from __future__ import annotations
 
 import argparse
+import logging
 import json
 import os
 import shutil
@@ -32,6 +33,7 @@ from typing import Any, Callable, Mapping
 
 from tools.media_validity import MIN_SOCIAL_VIDEO_SECONDS
 
+LOGGER = logging.getLogger(__name__)
 OUTPUT_NAME = "promo-video.mp4"
 LEGACY_NAME = "promo-video.slideshow-legacy.mp4"
 DEFAULT_ROOT = Path(os.environ.get("RELEASE_PROMO_CLIP_ROOT") or r"C:\Users\David\Documents\Automation tool")
@@ -62,6 +64,45 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+
+# Fields the child (build_release_promo_clip) writes into pack metadata.json.
+# The make_release_chapter_pack hook must re-read and keep these after the child exits.
+CHILD_PACK_METADATA_KEYS = (
+    "motion_clip",
+    "video",
+    "duration",
+    "videoNeedsRebuild",
+)
+
+HOOK_PACK_METADATA_KEYS = (
+    "promo_clip",
+    "promoClipHold",
+)
+
+
+def merge_pack_metadata_after_child(
+    payload: Mapping[str, Any],
+    disk: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Merge hook payload with metadata.json the child just wrote.
+
+    Starts from the in-memory payload the hook had before the child ran, then
+    keeps every child field (motion_clip, video, duration, videoNeedsRebuild)
+    and any other key that exists only on disk. Hook-only promo_clip /
+    promoClipHold values from the payload are applied last so a hold is recorded
+    without wiping the child's fields.
+    """
+    merged = dict(payload or {})
+    on_disk = dict(disk or {})
+    for key, value in on_disk.items():
+        if key in CHILD_PACK_METADATA_KEYS or key not in merged:
+            merged[key] = value
+    for key in HOOK_PACK_METADATA_KEYS:
+        if key in (payload or {}):
+            merged[key] = payload[key]
+    return merged
 
 
 def retire_promo_video(video: Path) -> None:
@@ -247,6 +288,7 @@ def build_release_promo_clip(
     skip_comfy_guard: bool = False,
     store_root: Path | None = None,
     now_fn: Callable[[], str] | None = None,
+    force: bool = False,
 ) -> dict[str, Any]:
     """Build or verify promo-video.mp4 in ``folder``. Never starts ComfyUI unless produce runs."""
     from tools import chapter_video_wiring as cvw
@@ -285,26 +327,65 @@ def build_release_promo_clip(
             else:
                 still_sha = _sha256_file(source)
                 existing_meta = meta.get("motion_clip") if isinstance(meta.get("motion_clip"), dict) else {}
-                if (
-                    existing_meta.get("source_image_sha256") == still_sha
+                from tools.i2v_production_adapter import (
+                    BACKEND_ID_WAN_22,
+                    SourceImageRef,
+                    resolve_prompt_fingerprint,
+                )
+                from tools.rejected_clip_shas import HOLD_REJECTED_CLIP_SHA, is_rejected_clip_sha
+                src_ref = SourceImageRef(
+                    source_image_sha256=still_sha,
+                    image_generation_complete=True,
+                    image_validation_complete=True,
+                    image_source_approved=True,
+                    source_width=1,
+                    source_height=1,
+                    source_character_intent=intent,
+                    source_character_id_or_na=character_id,
+                    asset_role=asset_role,
+                    source_path=str(source),
+                )
+                _pos, _neg, prompt_profile, prompt_hash = resolve_prompt_fingerprint(src_ref, None, BACKEND_ID_WAN_22)
+                can_reuse_pack = (
+                    not force
+                    and existing_meta.get("source_image_sha256") == still_sha
                     and str(existing_meta.get("kind") or existing_meta.get("clip_kind") or "release_promo") in {
                         "release_promo", "release", "promo", "",
                     }
-                ):
-                    ok, why = cvw.verify_motion_clip(video, existing_meta, min_seconds=cfg.min_seconds)
-                    if ok:
-                        return {
-                            "script": "build_release_promo_clip",
-                            "output": str(video),
-                            "created": True,
-                            "already_exists": True,
-                            "media_hold": False,
-                            "duration": existing_meta.get("duration"),
-                            "backend": existing_meta.get("backend"),
-                            "source_still": str(source),
-                            "started_at": started,
-                            "finished_at": started,
-                        }
+                )
+                if can_reuse_pack:
+                    rec_profile = existing_meta.get("prompt_profile", existing_meta.get("profile"))
+                    rec_hash = existing_meta.get("prompt_hash")
+                    existing_sha = existing_meta.get("asset_sha256")
+                    if video.is_file() and not existing_sha:
+                        existing_sha = _sha256_file(video)
+                    fingerprint_ok = rec_hash is not None and str(rec_hash).strip() and rec_profile is not None and str(rec_profile) == str(prompt_profile) and str(rec_hash).lower() == str(prompt_hash).lower()
+                    if is_rejected_clip_sha(existing_sha):
+                        LOGGER.info("refusing pack reuse: rejected clip sha %s", existing_sha)
+                    elif not fingerprint_ok:
+                        LOGGER.info("refusing pack reuse: missing or mismatched prompt fingerprint (legacy mismatch)")
+                    else:
+                        ok, why = cvw.verify_motion_clip(video, existing_meta, min_seconds=cfg.min_seconds)
+                        if ok:
+                            matched_key = existing_meta.get("video_idempotency_key") or existing_meta.get("idempotency_key") or ""
+                            LOGGER.info("reused_existing=true matched_key=%s profile=%s", matched_key, prompt_profile)
+                            print(f"reused_existing=true matched_key={matched_key} profile={prompt_profile}")
+                            return {
+                                "script": "build_release_promo_clip",
+                                "output": str(video),
+                                "created": True,
+                                "already_exists": True,
+                                "reused_existing": True,
+                                "idempotency_key": matched_key,
+                                "prompt_profile": prompt_profile,
+                                "prompt_hash": prompt_hash,
+                                "media_hold": False,
+                                "duration": existing_meta.get("duration"),
+                                "backend": existing_meta.get("backend"),
+                                "source_still": str(source),
+                                "started_at": started,
+                                "finished_at": started,
+                            }
                 produce = produce_fn or cvw.produce_chapter_clip
                 produce_kwargs: dict[str, Any] = dict(
                     workflow_id=f"release-promo:{folder.name}",
@@ -314,10 +395,15 @@ def build_release_promo_clip(
                     source_character_id_or_na=character_id,
                     asset_role=asset_role,
                     cfg=cfg,
+                    force=force,
                 )
                 if skip_comfy_guard:
                     produce_kwargs["skip_comfy_guard"] = True
                 result_obj = produce(source, **produce_kwargs)
+                result_sha = getattr(result_obj, "asset_sha256", None)
+                if result_obj is not None and is_rejected_clip_sha(result_sha):
+                    hold_reason = f"VIDEO_REQUIRED_MISSING:{HOLD_REJECTED_CLIP_SHA}:{result_sha}"
+                    result_obj = None
                 if not getattr(result_obj, "ready", False):
                     if not str(getattr(result_obj, "asset_path", "") or "").strip():
                         hold_reason = "VIDEO_REQUIRED_MISSING:CLIP_ASSET_PATH_MISSING"
@@ -365,15 +451,26 @@ def build_release_promo_clip(
         "wiring_version": result_obj.wiring_version,
         "kind": "release_promo",
         "profile": clip_profile,
+        "prompt_profile": clip_profile,
+        "prompt_hash": prompt_hash,
+        "reused_existing": bool(getattr(result_obj, "reused_existing", False)),
     }
     meta["video"] = str(video)
     meta["duration"] = result_obj.duration_seconds
     meta["videoNeedsRebuild"] = False
     _write_metadata(folder, meta)
+    reused = bool(getattr(result_obj, "reused_existing", False))
+    matched_key = str((getattr(result_obj, "clip_metadata", None) or {}).get("video_idempotency_key") or getattr(result_obj, "workflow_id", "") or "")
+    LOGGER.info("reused_existing=%s matched_key=%s profile=%s", reused, matched_key, clip_profile)
+    print(f"reused_existing={str(reused).lower()} matched_key={matched_key} profile={clip_profile}")
     return {
         "script": "build_release_promo_clip",
         "output": str(video),
         "created": True,
+        "reused_existing": reused,
+        "idempotency_key": matched_key,
+        "prompt_profile": clip_profile,
+        "prompt_hash": prompt_hash,
         "media_hold": False,
         "duration": result_obj.duration_seconds,
         "backend": result_obj.backend_used,
@@ -441,6 +538,7 @@ def run_release_promo_clip_job(
     python_exe: str | None = None,
     command: list[str] | None = None,
     cwd: Path | None = None,
+    force: bool = False,
 ) -> dict[str, Any]:
     """Run ``python -m tools.build_release_promo_clip --run`` in a subprocess.
 
@@ -454,6 +552,8 @@ def run_release_promo_clip_job(
         command = [str(py), "-m", "tools.build_release_promo_clip", "--folder", str(folder), "--run"]
         if still is not None:
             command.extend(["--still", str(still)])
+        if force:
+            command.append("--force")
     try:
         proc = subprocess.Popen(
             command,
@@ -509,6 +609,7 @@ def attach_release_pack_promo_clip(
     timeout: float = 900,
     still: Path | None = None,
     run_job: Callable[..., dict[str, Any]] | None = None,
+    force: bool = False,
 ) -> dict[str, Any]:
     """Additive pack hook: run the Wan clip job and record a clip-only hold on failure.
 
@@ -517,7 +618,7 @@ def attach_release_pack_promo_clip(
     """
     folder = Path(folder)
     job = run_job or run_release_promo_clip_job
-    result = job(folder, still=still, timeout=timeout)
+    result = job(folder, still=still, timeout=timeout, force=force)
     if result.get("media_hold") or not result.get("created"):
         meta = _read_metadata(folder)
         if "promoClipHold" not in meta:
@@ -543,6 +644,7 @@ def main(argv: list[str] | None = None) -> int:
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--dry-run", action="store_true", help="Inspect still, kohya pin, and intent only")
     group.add_argument("--run", action="store_true", help="Produce the clip (may start Research ComfyUI)")
+    parser.add_argument("--force", action="store_true", help="Skip cached/reused clips and build a new one")
     args = parser.parse_args(argv)
     folder = Path(args.folder)
     still = Path(args.still) if str(args.still).strip() else None
@@ -550,7 +652,7 @@ def main(argv: list[str] | None = None) -> int:
         report = inspect_folder(folder, still=still)
         print(json.dumps(report, indent=1))
         return 0 if report.get("ready") else 2
-    result = build_release_promo_clip(folder, still=still)
+    result = build_release_promo_clip(folder, still=still, force=bool(args.force))
     print(json.dumps(result, indent=1))
     return 0 if result.get("created") else 2
 

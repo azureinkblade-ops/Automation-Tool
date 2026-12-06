@@ -67,7 +67,7 @@ def i2v_packet_labels(backend_id: Optional[str], settings_sha: Optional[str] = N
         return {"model_id": MODEL_ID_WAN_22, "model_sha256": sha, "workflow_version": WORKFLOW_VERSION_WAN_22}
     return {"model_id": MODEL_ID_SVD_XT_1_1, "model_sha256": settings_sha or MODEL_SHA256_SVD_XT_1_1,
             "workflow_version": WORKFLOW_VERSION}
-BACKEND_SETTINGS_VERSION = "svd_xt_1_1_settings_v1"
+BACKEND_SETTINGS_VERSION = "i2v_settings_v2_prompt_profile"
 I2V_INPUT_TRANSFORM_ID = "FIT_INSIDE_LETTERBOX"
 SVD_NATIVE_WIDTH = 1024
 SVD_NATIVE_HEIGHT = 576
@@ -96,6 +96,7 @@ class JobState(str, Enum):
     READY = "READY"
     REVIEW_REQUIRED = "REVIEW_REQUIRED"
     FAILED = "FAILED"
+    SUPERSEDED = "SUPERSEDED"
 
 
 class ValidationStatus(str, Enum):
@@ -506,6 +507,69 @@ def motion_plan_hash(motion_plan: Optional[Mapping[str, Any]]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def prompt_pair_sha256(positive: str, negative: str) -> str:
+    """SHA256 of the exact final positive and negative prompt strings, after profile merging."""
+    raw = str(positive) + '\n--\n' + str(negative)
+    return hashlib.sha256(raw.encode('utf-8')).hexdigest()
+
+
+def pixel_settings_for_key(
+    backend_id: str,
+    settings: Optional["I2VSettings"],
+    motion_plan: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Frames, fps, resolution, model/LoRA files, sampler/steps/cfg that change pixels."""
+    mp = dict(motion_plan or {})
+    settings = settings or I2VSettings()
+    if backend_id == BACKEND_ID_WAN_22:
+        lora = str(mp.get("lora") or mp.get("lora_name") or mp.get("lora_sha256") or "")
+        models = "|".join(
+            [
+                WAN22_UNET,
+                WAN22_VAE,
+                WAN22_CLIP,
+                str(settings.model_sha256 or MODEL_SHA256_WAN_22),
+                lora,
+            ]
+        )
+        return {
+            "frame_count": int(mp.get("length") or settings.frame_count or WAN22_DEFAULT_LENGTH),
+            "fps": int(mp.get("fps") or settings.fps or WAN22_DEFAULT_FPS),
+            "width": int(settings.target_width or WAN22_NATIVE_WIDTH),
+            "height": int(settings.target_height or WAN22_NATIVE_HEIGHT),
+            "model_files": models,
+            "sampler": str(mp.get("sampler") or mp.get("sampler_name") or WAN22_DEFAULT_SAMPLER),
+            "steps": int(mp.get("steps") or WAN22_DEFAULT_STEPS),
+            "cfg": float(mp.get("cfg") or WAN22_DEFAULT_CFG),
+        }
+    return {
+        "frame_count": int(settings.frame_count),
+        "fps": int(settings.fps),
+        "width": int(settings.target_width),
+        "height": int(settings.target_height),
+        "model_files": str(settings.model_sha256 or MODEL_SHA256_SVD_XT_1_1),
+        "sampler": str(mp.get("sampler") or ""),
+        "steps": mp.get("steps"),
+        "cfg": mp.get("cfg"),
+    }
+
+
+def resolve_prompt_fingerprint(
+    source_image: "SourceImageRef",
+    motion_plan: Optional[Mapping[str, Any]],
+    backend_id: str,
+) -> tuple[str, str, str, str]:
+    """Return (positive, negative, profile, prompt_hash) after all profile/negative merging."""
+    if backend_id == BACKEND_ID_WAN_22:
+        pos, neg, profile = resolve_wan22_motion_prompts(motion_plan, source_image)
+    else:
+        mp = motion_plan or {}
+        pos = str(mp.get("positive_prompt") or mp.get("prompt") or "")
+        neg = str(mp.get("negative_prompt") or "")
+        profile = "default"
+    return pos, neg, profile, prompt_pair_sha256(pos, neg)
+
+
 def compute_video_idempotency_key(
     *,
     workflow_id: str,
@@ -514,7 +578,19 @@ def compute_video_idempotency_key(
     backend_settings_version: str,
     seed: int,
     motion_plan: Optional[Mapping[str, Any]],
+    profile: str = "",
+    positive_prompt: str = "",
+    negative_prompt: str = "",
+    frame_count: Any = None,
+    fps: Any = None,
+    width: Any = None,
+    height: Any = None,
+    model_files: str = "",
+    sampler: str = "",
+    steps: Any = None,
+    cfg: Any = None,
 ) -> str:
+    prompt_hash = prompt_pair_sha256(str(positive_prompt or ""), str(negative_prompt or ""))
     raw = "|".join(
         [
             workflow_id,
@@ -523,9 +599,61 @@ def compute_video_idempotency_key(
             backend_settings_version,
             str(int(seed)),
             motion_plan_hash(motion_plan),
+            str(profile or ""),
+            prompt_hash,
+            "" if frame_count is None else str(int(frame_count)),
+            "" if fps is None else str(int(fps)),
+            "" if width is None or height is None else f"{int(width)}x{int(height)}",
+            str(model_files or ""),
+            str(sampler or ""),
+            "" if steps is None else str(int(steps)),
+            "" if cfg is None else str(float(cfg)),
         ]
     )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def compute_video_idempotency_key_for_job(
+    *,
+    workflow_id: str,
+    source_image: "SourceImageRef",
+    backend_id: str,
+    seed: int,
+    motion_plan: Optional[Mapping[str, Any]] = None,
+    settings: Optional["I2VSettings"] = None,
+    backend_settings_version: str = BACKEND_SETTINGS_VERSION,
+) -> tuple[str, str, str, str, str]:
+    """Resolve prompts first, then the key. Returns (key, positive, negative, profile, prompt_hash)."""
+    settings = settings or I2VSettings()
+    pos, neg, profile, prompt_hash = resolve_prompt_fingerprint(source_image, motion_plan, backend_id)
+    pixels = pixel_settings_for_key(backend_id, settings, motion_plan)
+    key = compute_video_idempotency_key(
+        workflow_id=workflow_id,
+        source_image_sha256=source_image.source_image_sha256,
+        backend_id=backend_id,
+        backend_settings_version=backend_settings_version,
+        seed=seed,
+        motion_plan=motion_plan,
+        profile=profile,
+        positive_prompt=pos,
+        negative_prompt=neg,
+        **pixels,
+    )
+    return key, pos, neg, profile, prompt_hash
+
+
+def cached_prompt_fingerprint_matches(record: Any, *, profile: str, prompt_hash: str) -> bool:
+    """Defense in depth: missing recorded profile or prompt hash is a mismatch."""
+    result = getattr(record, "result", None) or {}
+    rec_profile = getattr(record, "prompt_profile", None)
+    if rec_profile is None:
+        rec_profile = result.get("prompt_profile") if "prompt_profile" in result else None
+    rec_hash = getattr(record, "prompt_hash", None)
+    if rec_hash is None:
+        rec_hash = result.get("prompt_hash") if "prompt_hash" in result else None
+    if rec_profile is None or rec_hash is None or not str(rec_hash).strip():
+        return False
+    return str(rec_profile) == str(profile) and str(rec_hash).lower() == str(prompt_hash).lower()
 
 
 @dataclass
@@ -545,6 +673,10 @@ class VideoJobRecord:
     comfy_prompt_id: Optional[str] = None
     result_artifact_path: Optional[str] = None
     result_video_sha256: Optional[str] = None
+    prompt_profile: Optional[str] = None
+    prompt_hash: Optional[str] = None
+    superseded_reason: Optional[str] = None
+    superseded_at: Optional[str] = None
 
 
 class VideoJobStore:
@@ -1036,6 +1168,8 @@ class GenerateVideoResult:
     gpu_owner_job_id: Optional[str] = None
     reused_existing: bool = False
     infrastructure_attempts: int = 0
+    prompt_profile: Optional[str] = None
+    prompt_hash: Optional[str] = None
     transform: Optional[Dict[str, Any]] = None
     # P2: non-canon Wan shadow packet (None when I2V_WAN_SHADOW off / skipped)
     wan_shadow: Optional[Dict[str, Any]] = None
@@ -1096,6 +1230,7 @@ class ImageToVideoAdapter:
         workflow_id: Optional[str] = None,
         temporal_flicker: str = TemporalFlicker.NONE.value,
         force_infra_failure_once: bool = False,
+        force: bool = False,
     ) -> GenerateVideoResult:
         settings = settings or I2VSettings(model_sha256=self.model_sha256)
         # Allowlist via i2v_backend_registry: SVD default; Wan P1-ready opt-in;
@@ -1121,18 +1256,24 @@ class ImageToVideoAdapter:
         assert_source_approved(source_image)
 
         wf_id = workflow_id or str(uuid.uuid4())
-        idem = compute_video_idempotency_key(
+        idem, pos, neg, prompt_profile, prompt_hash = compute_video_idempotency_key_for_job(
             workflow_id=wf_id,
-            source_image_sha256=source_image.source_image_sha256,
+            source_image=source_image,
             backend_id=backend_id,
-            backend_settings_version=BACKEND_SETTINGS_VERSION,
             seed=seed,
             motion_plan=motion_plan,
+            settings=settings,
         )
 
-        existing = self.store.get_by_idempotency(idem)
+        existing = None if force else self.store.get_by_idempotency(idem)
         if existing and existing.state == JobState.READY.value and existing.result:
-            if not self.store.verify_ready_artifact(existing):
+            from tools.rejected_clip_shas import is_rejected_clip_sha, JOB_STATE_SUPERSEDED
+            result_sha = existing.result_video_sha256 or (existing.result or {}).get("video_sha256")
+            if existing.state == JOB_STATE_SUPERSEDED or is_rejected_clip_sha(result_sha):
+                existing = None
+            elif not cached_prompt_fingerprint_matches(existing, profile=prompt_profile, prompt_hash=prompt_hash):
+                existing = None
+            elif not self.store.verify_ready_artifact(existing):
                 # Hash mismatch or missing file — do not declare READY; regenerate
                 existing.state = JobState.QUEUED.value
                 existing.failure_reason = "READY_ARTIFACT_HASH_MISMATCH"
@@ -1140,6 +1281,8 @@ class ImageToVideoAdapter:
             else:
                 reused = GenerateVideoResult(**existing.result)
                 reused.reused_existing = True
+                reused.prompt_profile = prompt_profile
+                reused.prompt_hash = prompt_hash
                 return reused
         # Crash reconcile: GENERATING with accepted Comfy id must not double-submit
         recovered_video_bytes: Optional[bytes] = None
@@ -1217,6 +1360,8 @@ class ImageToVideoAdapter:
                 idempotency_key=idem,
                 state=JobState.QUEUED.value,
                 backend_id=backend_id,
+                prompt_profile=prompt_profile,
+                prompt_hash=prompt_hash,
             )
             self.store.save(record)
 
@@ -1487,8 +1632,12 @@ class ImageToVideoAdapter:
                 transform=asdict(transform),
                 video_path_durable=vp_durable,
                 video_path_durable_reason=vp_reason,
+                prompt_profile=prompt_profile,
+                prompt_hash=prompt_hash,
             )
             record.state = state
+            record.prompt_profile = prompt_profile
+            record.prompt_hash = prompt_hash
             record.result = result.to_dict()
             self.store.save(record)
             out_result = result
