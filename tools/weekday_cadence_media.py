@@ -37,6 +37,7 @@ from tools.weekday_cadence_config import (
     COMFYUI_PORT,
     DEPICTION_GOVERNED,
     DEPICTION_NOT_GOVERNED,
+    DEPICTION_SCENERY_ONLY,
     DEPICTION_UNKNOWN,
     HOLD_CLIP_MISSING,
     HOLD_GRAY_LOOK_UNDECIDED,
@@ -614,6 +615,9 @@ _NOT_GOVERNED_SIDECAR_STATUS = frozenset({
     "NOT_APPLICABLE_NO_GOVERNED_CHARACTER",
     "NO_GOVERNED_CHARACTER",
 })
+_SCENERY_SIDECAR_CLASSES = frozenset({
+    "SCENERY_ONLY", "ENVIRONMENT_ONLY", "OBJECT_ONLY", "ABSTRACT",
+})
 
 
 def depiction_from_still(path: Path | None) -> str:
@@ -641,6 +645,9 @@ def depiction_from_still(path: Path | None) -> str:
         or str(rec.get("CHARACTER_ID") or rec.get("character_id") or "").strip()
     ):
         return DEPICTION_GOVERNED
+    intent_class = str(rec.get("IMAGE_INTENT_CLASS") or "").strip().upper()
+    if intent_class in _SCENERY_SIDECAR_CLASSES:
+        return DEPICTION_SCENERY_ONLY
     if status in _NOT_GOVERNED_SIDECAR_STATUS or status.endswith("NO_GOVERNED_CHARACTER"):
         return DEPICTION_NOT_GOVERNED
     return DEPICTION_UNKNOWN

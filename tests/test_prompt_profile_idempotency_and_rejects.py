@@ -24,8 +24,11 @@ from tools.rejected_clip_shas import (
     rejected_clip_reason,
 )
 from tools.wan_clip_profile import (
+    PROFILE_PRESERVE_FRAME,
     PROFILE_STATIC_SCENE,
     PROFILE_STATIC_SUBJECT,
+    WAN22_PRESERVE_FRAME_NEGATIVE,
+    WAN22_PRESERVE_FRAME_POSITIVE,
     WAN22_STATIC_SCENE_NEGATIVE,
     WAN22_STATIC_SUBJECT_NEGATIVE,
 )
@@ -67,11 +70,14 @@ def _job_key(*, intent: str, character_id: str, asset_role: str = "", seed: int 
 
 def test_static_subject_and_static_scene_keys_differ_same_still_seed_settings():
     subject = _job_key(intent="CHARACTER", character_id="kai")
-    scene = _job_key(intent="not_governed", character_id="n/a")
+    ungoverned = _job_key(intent="not_governed", character_id="n/a")
+    scenery = _job_key(intent="scenery_only", character_id="n/a")
     assert subject[3] == PROFILE_STATIC_SUBJECT
-    assert scene[3] == PROFILE_STATIC_SCENE
-    assert subject[0] != scene[0]
-    assert subject[4] != scene[4]
+    assert ungoverned[3] == PROFILE_PRESERVE_FRAME
+    assert scenery[3] == PROFILE_STATIC_SCENE
+    assert subject[0] != ungoverned[0] != scenery[0]
+    assert subject[0] != scenery[0]
+    assert subject[4] != ungoverned[4] != scenery[4]
 
 
 def test_flipping_one_word_in_negative_prompt_changes_key():
@@ -106,7 +112,7 @@ def test_flipping_one_word_in_negative_prompt_changes_key():
 def test_same_inputs_keep_the_same_key():
     a = _job_key(intent="not_governed", character_id="n/a")
     b = _job_key(intent="not_governed", character_id="n/a")
-    assert a[0] == b[0] and a[3] == PROFILE_STATIC_SCENE and a[4] == b[4]
+    assert a[0] == b[0] and a[3] == PROFILE_PRESERVE_FRAME and a[4] == b[4]
 
 
 def test_force_skips_reuse(tmp_path: Path):
@@ -161,3 +167,35 @@ def test_social_review_seven_shas_are_rejected():
         assert is_rejected_clip_sha(row["sha256"])
         assert rejected_clip_reason(row["sha256"]) == REASON_SOCIAL_REVIEW_2026_12_06
         assert row["reason"] == REASON_SOCIAL_REVIEW_2026_12_06
+
+
+def test_preserve_frame_key_differs_from_static_scene_same_still():
+    common = dict(
+        workflow_id="wf-same",
+        source_image_sha256="ab" * 32,
+        backend_id=BACKEND_ID_WAN_22,
+        backend_settings_version=BACKEND_SETTINGS_VERSION,
+        seed=42,
+        motion_plan={},
+        frame_count=73,
+        fps=24,
+        width=720,
+        height=1280,
+        model_files="same-models",
+        sampler="uni_pc",
+        steps=8,
+        cfg=1.0,
+    )
+    scene = compute_video_idempotency_key(
+        **common,
+        profile=PROFILE_STATIC_SCENE,
+        positive_prompt="static scene, no people, no figures, subtle ambient motion, camera nearly still",
+        negative_prompt=WAN22_STATIC_SCENE_NEGATIVE,
+    )
+    preserve = compute_video_idempotency_key(
+        **common,
+        profile=PROFILE_PRESERVE_FRAME,
+        positive_prompt=WAN22_PRESERVE_FRAME_POSITIVE,
+        negative_prompt=WAN22_PRESERVE_FRAME_NEGATIVE,
+    )
+    assert scene != preserve

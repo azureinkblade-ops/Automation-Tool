@@ -11,7 +11,7 @@ from tools.backfill_pack_clip_intent import (
 from tools.build_release_promo_clip import merge_pack_metadata_after_child
 from tools.daily_pack_build import KOHYA_LORA_SHAS, sha256_file, validate_pack
 from tools.rejected_clip_shas import SOCIAL_REVIEW_REJECTED_CLIPS
-from tools.wan_clip_profile import PROFILE_STATIC_SCENE
+from tools.wan_clip_profile import INTENT_UNGOVERNED_PRESENT_OR_SCENE, PROFILE_PRESERVE_FRAME, PROFILE_STATIC_SCENE
 
 
 def test_merge_keeps_child_motion_clip_video_and_duration():
@@ -62,9 +62,10 @@ def test_structured_intent_from_depiction_not_from_visual():
     }
     intent = structured_intent_from_pack_item(item)
     assert intent["source_character_intent"] == "not_governed"
-    assert intent["canonical_intent"] == "INTENT_NO"
-    assert intent["prompt_profile"] == PROFILE_STATIC_SCENE
-    assert intent["static_scene_rerender_eligible"] is True
+    assert intent["canonical_intent"] == INTENT_UNGOVERNED_PRESENT_OR_SCENE
+    assert intent["prompt_profile"] == PROFILE_PRESERVE_FRAME
+    assert intent["static_scene_rerender_eligible"] is False
+    assert intent["rerender_eligible"] is True
     assert "woman" not in json.dumps(intent).lower() or intent["source_character_intent"] == "not_governed"
 
 
@@ -103,8 +104,9 @@ def test_collect_lists_social_review_seven_first(tmp_path: Path):
     assert all(r["social_review_rejected"] for r in first7)
     assert all(not r["social_review_rejected"] for r in rows[7:])
     for row in first7:
-        assert row["intent"]["prompt_profile"] == PROFILE_STATIC_SCENE
-        assert row["static_scene_rerender_eligible"] is True
+        assert row["intent"]["prompt_profile"] == PROFILE_PRESERVE_FRAME
+        assert row["static_scene_rerender_eligible"] is False
+        assert row["rerender_eligible"] is True
 
 
 def test_validate_pack_does_not_consult_video_job_cache(tmp_path: Path, monkeypatch):

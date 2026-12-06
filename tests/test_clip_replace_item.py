@@ -41,7 +41,7 @@ def make_pack(root: Path, b, *, approve: bool = True) -> Path:
     live = root / "daily-social" / DATE
     write_pack(live, DATE)
     manifest = json.loads((live / "manifest.json").read_text())
-    manifest["items"][0]["depiction"] = "not_governed"  # structured intent: static_scene
+    manifest["items"][0]["depiction"] = "not_governed"  # structured intent: preserve_frame
     (live / "manifest.json").write_text(json.dumps(manifest))
     if approve:
         assert b.approve(DATE, "Social") == 0
@@ -56,7 +56,7 @@ def make_clip(root: Path, name="new.mp4", seconds=6.0, *, sidecar=True, **overri
     if sidecar:
         data = {"schema": 1, "date": DATE, "item_id": "a", "source_character_intent": "not_governed",
                 "CHARACTER_ID": "n/a", "character_id": "n/a", "asset_role": "", "depicted_characters": [],
-                "prompt_profile": "static_scene", "asset_sha256": sha(clip.read_bytes()), "backend": "wan_22",
+                "prompt_profile": "preserve_frame", "asset_sha256": sha(clip.read_bytes()), "backend": "wan_22",
                 "outcome": "SOCIAL_READY", "workflow_id": f"rerender-{DATE}-A"}
         data.update(override)
         (folder / (name + ".clip.json")).write_text(json.dumps(data))
@@ -243,7 +243,7 @@ def test_replace_clip_on_unapproved_pack_flags_item_without_a_marker(env):
     ("too_short", {"seconds": 1.0}, "CLIP_TOO_SHORT"),
     ("no_sidecar", {"sidecar": False}, "CLIP_SIDECAR_MISSING"),
     ("character_profile", {"character_id": "EN-1", "CHARACTER_ID": "EN-1", "prompt_profile": "static_subject"},
-     "CLIP_PROFILE_MISMATCH:sidecar=static_subject:item=static_scene"),
+     "CLIP_PROFILE_MISMATCH:sidecar=static_subject:item=preserve_frame"),
     ("declared_profile_wrong", {"prompt_profile": "static_subject"}, "CLIP_SIDECAR_PROFILE_FIELD_MISMATCH"),
     ("no_declared_profile", {"prompt_profile": ""}, "CLIP_SIDECAR_PROFILE_MISSING"),
     ("no_intent", {"source_character_intent": "", "CHARACTER_ID": "", "character_id": ""}, "CLIP_SIDECAR_INTENT_MISSING"),
@@ -280,7 +280,7 @@ def test_replace_clip_refuses_wrong_size_rejected_sha_and_unchanged(env, monkeyp
     same = make_clip(root, "same.mp4", sidecar=False)
     same.write_bytes(OLD_CLIP)
     (same.parent / "same.mp4.clip.json").write_text(json.dumps({
-        "source_character_intent": "not_governed", "CHARACTER_ID": "n/a", "prompt_profile": "static_scene",
+        "source_character_intent": "not_governed", "CHARACTER_ID": "n/a", "prompt_profile": "preserve_frame",
         "asset_sha256": sha(OLD_CLIP)}))
     reject(monkeypatch)  # nothing rejected
     assert b.replace_item(DATE, "a", same, "Research") == 1
@@ -397,7 +397,7 @@ def test_rerender_output_is_accepted_by_replace_item_end_to_end(env):
     assert "--replace-item" in result["replace_item_command"] and result["clip"] in result["replace_item_command"]
     assert "--review" in result["review_command"]
     side = json.loads(Path(result["clip"] + ".clip.json").read_text())
-    assert side["prompt_profile"] == "static_scene" and side["asset_sha256"] == sha(Path(result["clip"]).read_bytes())
+    assert side["prompt_profile"] == "preserve_frame" and side["asset_sha256"] == sha(Path(result["clip"]).read_bytes())
     assert b.replace_item(DATE, "EN-tiktok", Path(result["clip"]), "Research") == 0, last(root)["reasons"]
     assert item(live, "EN-tiktok")["review_state"] == "NEEDS_REVIEW"
 

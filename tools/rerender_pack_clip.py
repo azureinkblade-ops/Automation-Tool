@@ -55,7 +55,7 @@ def inspect_rerender(date: str, novel: str, *, social_root: Path, still: Path | 
     intent = structured_intent_from_pack_item(item)
     source = Path(still) if still else _tiktok_still(pack, novel)
     report = {
-        "ready": bool(source and source.is_file() and intent["static_scene_rerender_eligible"]),
+        "ready": bool(source and source.is_file() and intent["rerender_eligible"]),
         "date": date,
         "novel": novel,
         "item_id": f"{novel}-tiktok",
@@ -68,6 +68,7 @@ def inspect_rerender(date: str, novel: str, *, social_root: Path, still: Path | 
         "depicted_characters": intent["depicted_characters"],
         "prompt_profile": intent["prompt_profile"],
         "static_scene_rerender_eligible": intent["static_scene_rerender_eligible"],
+        "rerender_eligible": intent["rerender_eligible"],
         "evidence": intent["evidence"],
         "writes_into_pack": False,
         "replace_item_required": True,
@@ -76,8 +77,8 @@ def inspect_rerender(date: str, novel: str, *, social_root: Path, still: Path | 
     if not source or not source.is_file():
         report["reason"] = "STILL_MISSING"
         report["ready"] = False
-    elif not intent["static_scene_rerender_eligible"]:
-        report["reason"] = f"NOT_STATIC_SCENE_ELIGIBLE:{intent['prompt_profile']}"
+    elif not intent["rerender_eligible"]:
+        report["reason"] = f"NOT_RERENDER_ELIGIBLE:{intent['prompt_profile']}"
     return report
 
 

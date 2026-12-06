@@ -134,6 +134,13 @@ def test_depiction_gate_three_branches():
     assert clear.status == "ready"
     assert clear.hold_reason is None
 
+    scenery = apply_depiction_gate(
+        _item(platform="facebook", status="ready", media=["media/sf-yard.png"], depiction="scenery_only"),
+        approved=False, now=now, deadline=deadline,
+    )
+    assert scenery.status == "ready"
+    assert scenery.hold_reason is None
+
     unknown = apply_depiction_gate(
         _item(platform="instagram", status="ready", depiction="unknown"),
         approved=False, now=now, deadline=deadline,

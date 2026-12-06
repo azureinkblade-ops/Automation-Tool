@@ -9,12 +9,18 @@ from tools.wan_clip_profile import (
     HOLD_INTENT_MISSING,
     PROFILE_DEFAULT,
     PROFILE_INTENT_MISSING,
+    INTENT_UNGOVERNED_PRESENT_OR_SCENE,
+    PROFILE_PRESERVE_FRAME,
     PROFILE_STATIC_SCENE,
     PROFILE_STATIC_SUBJECT,
+    WAN22_PEOPLE_ENTERING_NEGATIVE,
+    WAN22_PRESERVE_FRAME_NEGATIVE,
+    WAN22_PRESERVE_FRAME_POSITIVE,
     WAN22_STATIC_SCENE_NEGATIVE,
     WAN22_STATIC_SCENE_POSITIVE,
     WAN22_STATIC_SUBJECT_NEGATIVE,
     WAN22_STATIC_SUBJECT_POSITIVE,
+    canonical_clip_intent,
     IntentMissingError,
     classify_wan_profile,
     resolve_wan_prompts,
@@ -114,7 +120,7 @@ def test_blank_ids_do_not_trigger_static_subject():
     assert not uses_static_subject_profile(character_id="N/A", intent="INTENT_NO")
     assert not uses_static_subject_profile(character_id="none", depicted_characters=["unknown"])
     pos, neg, profile = _resolve(intent="INTENT_NO", character_id="n/a")
-    assert profile == PROFILE_STATIC_SCENE
+    assert profile == PROFILE_PRESERVE_FRAME
 
 
 def test_shared_duration_floor_is_2_9_and_aliased():
@@ -199,11 +205,16 @@ def test_missing_or_corrupt_intent_fails_closed():
     assert profile == PROFILE_STATIC_SUBJECT and pos == RESEARCH_POS
     pos, neg, profile = _resolve(character_id="kai", intent="")
     assert profile == PROFILE_STATIC_SUBJECT
-    # Scenery with a valid no-character intent uses static-scene; scenery without one holds.
+    # not_governed on a scenery role still allows people (preserve_frame).
+    # A scenery role with no classifiable intent stays held.
     pos, neg, profile = _resolve(asset_role="landscape", intent="not_governed")
-    assert profile == PROFILE_STATIC_SCENE
+    assert profile == PROFILE_PRESERVE_FRAME
     pos, neg, profile = _resolve(asset_role="landscape")
     assert profile == PROFILE_INTENT_MISSING
+    pos, neg, profile = _resolve(asset_role="landscape", intent="INTENT_NO")
+    assert profile == PROFILE_STATIC_SCENE
+    pos, neg, profile = _resolve(intent="scenery_only")
+    assert profile == PROFILE_STATIC_SCENE
 
 
 def test_cadence_corrupt_sidecar_is_intent_missing(tmp_path: Path):
@@ -300,3 +311,33 @@ def test_people_negatives_are_on_static_scene_and_static_subject():
         asset_role="release still",
     )
     assert profile == PROFILE_STATIC_SCENE and pos == WAN22_STATIC_SCENE_POSITIVE
+
+def test_not_governed_uses_preserve_frame_prompts():
+    pos, neg, profile = _resolve(intent="not_governed", character_id="n/a")
+    assert profile == PROFILE_PRESERVE_FRAME
+    assert pos == WAN22_PRESERVE_FRAME_POSITIVE
+    assert neg == WAN22_PRESERVE_FRAME_NEGATIVE
+    assert WAN22_PEOPLE_ENTERING_NEGATIVE in neg
+    for term in ("people", "person", "figure walking in", "extra person", "new character", "morphing", "face change", "new objects"):
+        assert term in neg
+    assert "no people" not in pos
+    assert canonical_clip_intent(intent="not_governed") == INTENT_UNGOVERNED_PRESENT_OR_SCENE
+    # depiction token and historical canonical without a scenery role
+    assert classify_wan_profile(intent="not_governed_depiction") == PROFILE_PRESERVE_FRAME
+    assert classify_wan_profile(intent=INTENT_UNGOVERNED_PRESENT_OR_SCENE) == PROFILE_PRESERVE_FRAME
+
+
+def test_scenery_only_and_environment_only_use_static_scene():
+    for token in ("scenery_only", "environment_only", "depiction_scenery_only", "skipped_structured_environment_only"):
+        pos, neg, profile = _resolve(intent=token)
+        assert profile == PROFILE_STATIC_SCENE, token
+        assert pos == WAN22_STATIC_SCENE_POSITIVE
+    assert canonical_clip_intent(intent="scenery_only") == "INTENT_NO"
+
+
+def test_governed_stays_static_subject():
+    pos, neg, profile = _resolve(intent="governed")
+    assert profile == PROFILE_STATIC_SUBJECT
+    assert pos == RESEARCH_POS
+    assert canonical_clip_intent(intent="governed") == "CHARACTER"
+

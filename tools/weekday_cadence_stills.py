@@ -17,6 +17,7 @@ from typing import Any, Callable, Iterator, Mapping
 from tools.weekday_cadence_config import (
     DEPICTION_GOVERNED,
     DEPICTION_NOT_GOVERNED,
+    DEPICTION_SCENERY_ONLY,
     DEPICTION_UNKNOWN,
 )
 
@@ -97,7 +98,14 @@ def structured_image_intent(
                 "depicted_characters": [],
                 "origin": "weekday_cadence_bank",
             }
-        if evidence == DEPICTION_NOT_GOVERNED:
+        if evidence == DEPICTION_SCENERY_ONLY or evidence == DEPICTION_NOT_GOVERNED:
+            # scenery_only is the explicit environment-only path. not_governed
+            # currently uses the same still mapping: dropping ENVIRONMENT_ONLY
+            # would let the Main Posts canon gate bind the novel lead into the
+            # still, and cadence_identity_acceptance_scope would still skip
+            # identity review for not_governed — a governed character could be
+            # generated and auto-accepted. Wan classification is independent
+            # (preserve_frame). See the report on this change.
             return {
                 "depicted_characters": [],
                 "background_only": True,
@@ -118,7 +126,10 @@ def structured_image_intent(
             depicted_characters=keys,
             origin="weekday_cadence_bank",
         )
-    if evidence == DEPICTION_NOT_GOVERNED:
+    if evidence == DEPICTION_SCENERY_ONLY or evidence == DEPICTION_NOT_GOVERNED:
+        # Keep not_governed on ENVIRONMENT_ONLY for still generation only.
+        # Changing it would weaken the identity gate (lead bound + acceptance skipped).
+        # Wan clips classify not_governed as preserve_frame independently.
         return ImageIntentRequest(
             depicted_characters=(),
             background_only=True,
@@ -251,12 +262,14 @@ def cadence_identity_acceptance_scope(
     sink = notes if notes is not None else []
 
     def scoped(image_path, *, path_id, error_cls=None, **kwargs):
-        if str(depiction or "").strip() == DEPICTION_NOT_GOVERNED:
-            note = IDENTITY_NOTE_SCENERY_SKIPPED if scenery else IDENTITY_NOTE_NOT_GOVERNED_SKIPPED
+        depiction_token = str(depiction or "").strip()
+        scenery_skip = bool(scenery) or depiction_token == DEPICTION_SCENERY_ONLY
+        if depiction_token in {DEPICTION_NOT_GOVERNED, DEPICTION_SCENERY_ONLY}:
+            note = IDENTITY_NOTE_SCENERY_SKIPPED if scenery_skip else IDENTITY_NOTE_NOT_GOVERNED_SKIPPED
             sink.append(f"{note}:{path_id}")
             return ip.IdentityGateResult(
                 "NO", "BYPASS", True, False,
-                "CADENCE_SCENERY_ONLY" if scenery else "CADENCE_NOT_GOVERNED_DEPICTION", path_id, str(image_path or "")
+                "CADENCE_SCENERY_ONLY" if scenery_skip else "CADENCE_NOT_GOVERNED_DEPICTION", path_id, str(image_path or "")
             )
         kwargs["quarantine"] = False
         try:
@@ -304,7 +317,7 @@ def generate_cadence_still(
     when it differs from the 1024x1024 profile default. It is never passed as
     a keyword to generate_promo_image_v2 (that function has no size parameter).
     """
-    if depiction == DEPICTION_UNKNOWN:
+    if depiction not in {DEPICTION_GOVERNED, DEPICTION_NOT_GOVERNED, DEPICTION_SCENERY_ONLY}:
         raise StillGenerationBlocked("NO_STRUCTURED_DEPICTION_EVIDENCE")
     context = load_chapter_context(novel, chapter, loader=chapter_loader)
     prompt = build_still_prompt(
@@ -314,9 +327,9 @@ def generate_cadence_still(
         title=context.get("title") or "",
     )
     lowered = prompt.lower()
-    for banned in ("[approval:", "no governed characters", "needs david's approval"):
+    for banned in ("[approval:", "no governed characters", "scenery only", "needs david's approval"):
         if banned in lowered:
-            prompt = prompt.replace("[APPROVAL:", "").replace("[no governed characters]", "")
+            prompt = prompt.replace("[APPROVAL:", "").replace("[no governed characters]", "").replace("[scenery only]", "")
             # Strip label tokens if a bank visual accidentally included the tag; the
             # visual line itself should already be clean.
     intent = structured_image_intent(
@@ -349,7 +362,11 @@ def generate_cadence_still(
 
     def _invoke_scoped():
         if social_approves_identity:
-            with cadence_identity_acceptance_scope(depiction=depiction, notes=identity_notes):
+            with cadence_identity_acceptance_scope(
+                depiction=depiction,
+                notes=identity_notes,
+                scenery=(depiction == DEPICTION_SCENERY_ONLY),
+            ):
                 return _invoke_intent_scoped()
         return _invoke_intent_scoped()
 

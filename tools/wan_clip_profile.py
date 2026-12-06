@@ -2,13 +2,15 @@
 
 Character clips with a depicted character use Research's static-subject prompts
 (copied exactly from ComfyUI-Launch/video-rnd-20261203/framebatch.ps1, plus a
-shared people-negative). A RELEASE intent or scenery / no-depicted-character
-role uses the static-scene profile. The profile is chosen from structured intent
-only (sidecar or pack metadata), never from prompt wording.
+shared people-negative). A RELEASE intent or explicit scenery evidence uses the
+static-scene profile. A not_governed depiction (secondary or ungoverned people
+allowed; no governed identity) uses preserve_frame, which keeps existing
+subjects in place instead of prompting "no people". The profile is chosen from
+structured intent only (sidecar or pack metadata), never from prompt wording.
 
 Missing or corrupt structured intent fails closed (INTENT_MISSING). A depicted
 character always means static-subject. RELEASE with no depicted character means
-static-scene.
+static-scene. static_scene is only for explicit scenery evidence.
 
 The minimum presented-clip duration is tools.media_validity.MIN_SOCIAL_VIDEO_SECONDS
 (2.9 s) so a 73-frame 24 fps Wan clip still passes if muxing lands slightly under 3.0 s.
@@ -34,12 +36,27 @@ WAN22_STATIC_SCENE_NEGATIVE = (
     "people, person, figure walking in, extra person, new character, "
     "morphing, camera move, jump cut, identity change"
 )
+# Shared people-entering negatives used by preserve_frame (and already present on
+# static_subject / static_scene). Do not change the Research-copied strings above.
+WAN22_PEOPLE_ENTERING_NEGATIVE = (
+    "people, person, figure walking in, extra person, new character"
+)
+WAN22_PRESERVE_FRAME_POSITIVE = (
+    "keep the image exactly as composed, existing subjects stay in place with only "
+    "subtle natural motion (breathing, cloth, hair, ambient light), camera nearly still, "
+    "nothing new enters the frame"
+)
+WAN22_PRESERVE_FRAME_NEGATIVE = (
+    WAN22_PEOPLE_ENTERING_NEGATIVE + ", morphing, face change, new objects"
+)
 
 PROFILE_STATIC_SUBJECT = "static_subject"
 PROFILE_STATIC_SCENE = "static_scene"
+PROFILE_PRESERVE_FRAME = "preserve_frame"
 PROFILE_DEFAULT = "default"
 PROFILE_INTENT_MISSING = "INTENT_MISSING"
 HOLD_INTENT_MISSING = "INTENT_MISSING"
+INTENT_UNGOVERNED_PRESENT_OR_SCENE = "INTENT_UNGOVERNED_PRESENT_OR_SCENE"
 
 # Structured intent tokens (not prompt text) that select the static-subject profile.
 _CHARACTER_INTENTS = frozenset({
@@ -49,10 +66,17 @@ _CHARACTER_INTENTS = frozenset({
 _RELEASE_INTENTS = frozenset({
     "release", "release_clip", "release_still", "release_promo", "chapter_release",
 })
-_NO_CHARACTER_INTENTS = frozenset({
-    "intent_no", "not_governed", "not_governed_depiction",
-    "skipped_structured_environment_only", "scenery", "landscape",
-    "environment", "environment_only", "depiction_not_governed",
+# not_governed: secondary / ungoverned people may be in frame (preserve_frame).
+_UNGOVERNED_INTENTS = frozenset({
+    "not_governed", "not_governed_depiction", "depiction_not_governed",
+    "intent_ungoverned_present_or_scene",
+    "intent_no",  # historical canonical for not_governed; scenery role still selects static_scene
+})
+# Explicit scenery evidence only (static_scene). not_governed is not in this set.
+_SCENERY_INTENTS = frozenset({
+    "scenery", "landscape", "environment", "environment_only",
+    "skipped_structured_environment_only", "scenery_only", "depiction_scenery_only",
+    "intent_scenery_only",
 })
 _BLANK_IDS = frozenset({"", "n/a", "na", "none", "unknown", "null"})
 # Empty / placeholder intent tokens are treated as missing, not as scenery.
@@ -144,32 +168,39 @@ def classify_wan_profile(
     asset_role: Any = "",
     depicted_characters: Sequence[Any] = (),
 ) -> str:
-    """Return static_subject, static_scene, default, or INTENT_MISSING from structured fields only."""
+    """Return static_subject, static_scene, preserve_frame, or INTENT_MISSING from structured fields only."""
     has_id = _has_character_id(character_id, depicted_characters)
     role = _role_key(asset_role)
     token = _norm_token(intent)
     known_character = token in _CHARACTER_INTENTS
     known_release = token in _RELEASE_INTENTS
-    known_no_character = token in _NO_CHARACTER_INTENTS
-    scenery_only = is_scenery_role(asset_role) and not has_id
+    known_ungoverned = token in _UNGOVERNED_INTENTS
+    known_scenery = token in _SCENERY_INTENTS
+    scenery_role = is_scenery_role(asset_role) and not has_id
     release_without_character = (known_release or role in _RELEASE_ROLES) and not has_id
 
     # A depicted character always uses static-subject, even on a scenery or release role.
     if has_id:
         return PROFILE_STATIC_SUBJECT
-    if role in _CHARACTER_ROLES and not scenery_only:
+    if role in _CHARACTER_ROLES and not scenery_role:
         return PROFILE_STATIC_SUBJECT
     if known_character:
         return PROFILE_STATIC_SUBJECT
-    # RELEASE with no depicted character means scene. So does scenery / no-character intent.
+    # RELEASE with no depicted character means scene.
     if release_without_character:
         return PROFILE_STATIC_SCENE
-    if scenery_only:
-        if known_no_character or known_release or known_character:
-            return PROFILE_STATIC_SCENE
-        return PROFILE_INTENT_MISSING
-    if known_no_character:
+    # Explicit scenery tokens (scenery_only, environment_only, ...).
+    if known_scenery:
         return PROFILE_STATIC_SCENE
+    # Historical INTENT_NO plus an existing scenery role is structured scenery evidence.
+    if token == "intent_no" and scenery_role:
+        return PROFILE_STATIC_SCENE
+    # not_governed (and bare INTENT_NO) keeps existing subjects; do not prompt "no people".
+    if known_ungoverned:
+        return PROFILE_PRESERVE_FRAME
+    # A scenery role with no classifiable intent stays held.
+    if scenery_role:
+        return PROFILE_INTENT_MISSING
     return PROFILE_INTENT_MISSING
 
 
@@ -207,6 +238,8 @@ def canonical_clip_intent(
         return "RELEASE"
     if kind == "character" or token in _CHARACTER_INTENTS:
         return "CHARACTER"
+    if profile == PROFILE_PRESERVE_FRAME:
+        return INTENT_UNGOVERNED_PRESENT_OR_SCENE
     return "INTENT_NO"
 
 
@@ -236,6 +269,8 @@ def resolve_wan_prompts(
         return WAN22_STATIC_SUBJECT_POSITIVE, WAN22_STATIC_SUBJECT_NEGATIVE, PROFILE_STATIC_SUBJECT
     if profile == PROFILE_STATIC_SCENE:
         return WAN22_STATIC_SCENE_POSITIVE, WAN22_STATIC_SCENE_NEGATIVE, PROFILE_STATIC_SCENE
+    if profile == PROFILE_PRESERVE_FRAME:
+        return WAN22_PRESERVE_FRAME_POSITIVE, WAN22_PRESERVE_FRAME_NEGATIVE, PROFILE_PRESERVE_FRAME
     return str(positive or ""), str(negative or default_negative), PROFILE_DEFAULT
 
 

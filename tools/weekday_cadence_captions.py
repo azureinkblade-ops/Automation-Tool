@@ -15,6 +15,7 @@ from tools.weekday_cadence_config import (
     COPY_BANK_V2_RELATIVE,
     DEPICTION_GOVERNED,
     DEPICTION_NOT_GOVERNED,
+    DEPICTION_SCENERY_ONLY,
     DEPICTION_UNKNOWN,
     KNOWN_PATREON_TIERS,
     TIER_INNER,
@@ -175,6 +176,7 @@ def _extract_x_text(block: str) -> str:
 
 _APPROVAL_MARK = "[APPROVAL:"
 _NO_GOVERNED_RE = re.compile(r"\[no governed characters\]", re.I)
+_SCENERY_ONLY_RE = re.compile(r"\[scenery only\]", re.I)
 _CONVENTION_RE = re.compile(
     r"\[APPROVAL:\s*needs David's approval for media\]",
     re.I,
@@ -194,14 +196,16 @@ def bank_uses_approval_convention(text: str) -> bool:
 def _section_depiction_map(text: str) -> list[tuple[int, str | None]]:
     """(position, section depiction or None if the heading does not say).
 
-    Only an explicit `[no governed characters]` tag on the heading counts.
-    The Supplement statement is handled separately so ### subheads inside
-    Supplement do not clear it.
+    Only an explicit `[scenery only]` or `[no governed characters]` tag on the
+    heading counts. The Supplement statement is handled separately so ###
+    subheads inside Supplement do not clear it.
     """
     marks: list[tuple[int, str | None]] = []
     for match in _HEADING_RE.finditer(text):
         heading = match.group(0)
-        if _NO_GOVERNED_RE.search(heading):
+        if _SCENERY_ONLY_RE.search(heading):
+            marks.append((match.start(), DEPICTION_SCENERY_ONLY))
+        elif _NO_GOVERNED_RE.search(heading):
             marks.append((match.start(), DEPICTION_NOT_GOVERNED))
         else:
             marks.append((match.start(), None))
@@ -246,19 +250,25 @@ def depiction_for_bank_block(
     """Return (depiction, needs_approval) from Writer's per-item markers.
 
     `[APPROVAL: …]` is structured evidence that a governed character is shown.
-    An explicit `[no governed characters]` tag, or the Supplement's explicit
-    statement for its listed items, is structured evidence that none is shown.
+    An explicit `[scenery only]` tag (item or heading) is structured scenery
+    evidence. An explicit `[no governed characters]` tag, or the Supplement's
+    explicit statement for its listed items, is structured evidence that no
+    governed character is shown (secondary / ungoverned people may still appear).
     Untagged items are unknown even when the bank documents the tagging
     convention. Missing structured evidence never authorizes acceptance.
     """
     del convention  # never treat an untagged item as not_governed
     if _APPROVAL_MARK in (block or ""):
         return DEPICTION_GOVERNED, True
-    if (
-        _NO_GOVERNED_RE.search(block or "")
-        or section_depiction == DEPICTION_NOT_GOVERNED
-        or supplement_no_governed
-    ):
+    # Per-item tags beat a section heading so a people-allowed item is not
+    # collapsed into scenery_only (or the reverse) by a neighbour's heading.
+    if _SCENERY_ONLY_RE.search(block or ""):
+        return DEPICTION_SCENERY_ONLY, False
+    if _NO_GOVERNED_RE.search(block or ""):
+        return DEPICTION_NOT_GOVERNED, False
+    if section_depiction == DEPICTION_SCENERY_ONLY:
+        return DEPICTION_SCENERY_ONLY, False
+    if section_depiction == DEPICTION_NOT_GOVERNED or supplement_no_governed:
         return DEPICTION_NOT_GOVERNED, False
     return DEPICTION_UNKNOWN, False
 

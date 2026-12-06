@@ -45,6 +45,7 @@ from tools.weekday_cadence_config import (
     CHAPTER_SOURCE_ROYAL_ROAD,
     DEPICTION_GOVERNED,
     DEPICTION_NOT_GOVERNED,
+    DEPICTION_SCENERY_ONLY,
     DEPICTION_UNKNOWN,
     HOLD_AWAITING_DAVID,
     HOLD_GRAY_LOOK_UNDECIDED,
@@ -551,11 +552,15 @@ def apply_x_default(item: CadenceItem, config: WeekdayCadenceConfig) -> CadenceI
 
 
 def merge_depiction(*values: str | None) -> str:
+    """Governed wins (fail closed). not_governed beats scenery_only so a
+    people-allowed tag is never collapsed into a no-people profile."""
     cleaned = [str(value or "").strip() or DEPICTION_UNKNOWN for value in values]
     if DEPICTION_GOVERNED in cleaned:
         return DEPICTION_GOVERNED
     if DEPICTION_NOT_GOVERNED in cleaned:
         return DEPICTION_NOT_GOVERNED
+    if DEPICTION_SCENERY_ONLY in cleaned:
+        return DEPICTION_SCENERY_ONLY
     return DEPICTION_UNKNOWN
 
 
@@ -580,7 +585,7 @@ def apply_depiction_gate(
         return item
     evidence = merge_depiction(getattr(item, "depiction", None), pipeline_depiction)
     item.depiction = evidence
-    if evidence == DEPICTION_NOT_GOVERNED:
+    if evidence == DEPICTION_NOT_GOVERNED or evidence == DEPICTION_SCENERY_ONLY:
         return item
     if evidence == DEPICTION_GOVERNED:
         return apply_identity_cutoff(

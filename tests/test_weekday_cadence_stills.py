@@ -6,7 +6,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from tools.weekday_cadence_config import DEPICTION_GOVERNED, DEPICTION_NOT_GOVERNED, DEPICTION_UNKNOWN
+from tools.weekday_cadence_config import DEPICTION_GOVERNED, DEPICTION_NOT_GOVERNED, DEPICTION_SCENERY_ONLY, DEPICTION_UNKNOWN
 from tools.weekday_cadence_stills import (
     STILL_SIZE_FB_IG,
     STILL_SIZE_TIKTOK,
@@ -85,6 +85,17 @@ def test_structured_intent_is_context_not_prompt():
     if empty is None and isinstance(clean, dict):
         empty = clean.get("depicted_characters")
     assert tuple(empty or ()) == ()
+
+    scenery = structured_image_intent(
+        depiction=DEPICTION_SCENERY_ONLY,
+        novel="SF",
+        visual="The furnaces open over an empty yard.",
+        caption="The furnaces open.",
+    )
+    assert getattr(scenery, "background_only", None) is True or (isinstance(scenery, dict) and scenery.get("background_only") is True)
+    assert getattr(scenery, "requested_asset_type", None) == "ENVIRONMENT_ONLY" or (
+        isinstance(scenery, dict) and scenery.get("requested_asset_type") == "ENVIRONMENT_ONLY"
+    )
 
     assert structured_image_intent(depiction=DEPICTION_UNKNOWN, novel="HA") is None
 

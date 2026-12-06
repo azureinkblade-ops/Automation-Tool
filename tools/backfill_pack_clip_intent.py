@@ -26,6 +26,7 @@ from tools.rejected_clip_shas import SOCIAL_REVIEW_REJECTED_CLIPS, normalize_cli
 from tools.wan_clip_profile import (
     HOLD_INTENT_MISSING,
     PROFILE_INTENT_MISSING,
+    PROFILE_PRESERVE_FRAME,
     PROFILE_STATIC_SCENE,
     canonical_clip_intent,
     classify_wan_profile,
@@ -87,6 +88,7 @@ def structured_intent_from_pack_item(item: Mapping[str, Any] | None) -> dict[str
             "canonical_intent": HOLD_INTENT_MISSING,
             "prompt_profile": PROFILE_INTENT_MISSING,
             "static_scene_rerender_eligible": False,
+            "rerender_eligible": False,
             "evidence": "none",
             "status": HOLD_INTENT_MISSING,
         }
@@ -112,6 +114,7 @@ def structured_intent_from_pack_item(item: Mapping[str, Any] | None) -> dict[str
         "canonical_intent": canonical,
         "prompt_profile": profile,
         "static_scene_rerender_eligible": profile == PROFILE_STATIC_SCENE,
+        "rerender_eligible": profile in {PROFILE_STATIC_SCENE, PROFILE_PRESERVE_FRAME},
         "evidence": "pack_manifest_item",
         "status": "WOULD_WRITE" if profile != PROFILE_INTENT_MISSING else HOLD_INTENT_MISSING,
     }
@@ -201,6 +204,7 @@ def collect_locked_pack_clips(social_root: Path, dates: tuple[str, ...] = LOCKED
                 "intent": intent,
                 "would_write": _sidecar_fields(intent) if intent["status"] == "WOULD_WRITE" else None,
                 "static_scene_rerender_eligible": bool(intent["static_scene_rerender_eligible"]),
+                "rerender_eligible": bool(intent["rerender_eligible"]),
             })
     rows.sort(key=lambda row: (0 if row["social_review_rejected"] else 1,
                                social_review_priority_key(row["date"], row["novel"]),

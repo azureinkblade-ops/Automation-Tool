@@ -303,3 +303,43 @@ a text-only X post, untagged.
     x_items = [row for row in numbered if row.kind == "X post"]
     assert x_items
     assert all(row.depiction == "unknown" and row.needs_approval is False for row in x_items)
+
+
+def test_scenery_only_bank_tag_and_heading():
+    from tools.weekday_cadence_captions import depiction_for_bank_block, parse_copy_bank
+
+    depiction, needs = depiction_for_bank_block(
+        "**TikTok** [source SF-117] [scenery only]\n- Visual: Empty furnaces.",
+    )
+    assert depiction == "scenery_only" and needs is False
+
+    # [scenery only] wins over a section [no governed characters] heading? item tag is enough.
+    depiction, needs = depiction_for_bank_block(
+        "**TikTok** [source HP-141] [no governed characters]\n- Visual: A palm and a sparrow.",
+    )
+    assert depiction == "not_governed"
+
+    snippet = """# Weekday copy bank
+- Items tagged **[APPROVAL: needs David's approval for media]** show Kai, Kael, Liang or Jarek.
+
+## Day 1 (Week 1, Monday)
+### SF yard [scenery only]
+**TikTok** [source SF-117]
+- Caption: Empty furnaces.
+
+**TikTok** [source EN-127] [APPROVAL: needs David's approval for media]
+- Caption: Kael in the rain.
+
+**TikTok** [source HP-141] [no governed characters]
+- Caption: A secondary character at the gate.
+
+### HA: Heavenly Ascension System
+**TikTok** [source HA-84]
+- Caption: Untagged.
+"""
+    items = {(row.novel, row.chapter, row.kind): row for row in parse_copy_bank(snippet)}
+    assert items[("SF", 117, "TikTok")].depiction == "scenery_only"
+    assert items[("EN", 127, "TikTok")].depiction == "governed"
+    assert items[("HP", 141, "TikTok")].depiction == "not_governed"
+    assert items[("HA", 84, "TikTok")].depiction == "unknown"
+
