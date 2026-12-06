@@ -1,7 +1,17 @@
 # Launch only the Automation Tool Chrome helper (CDP 127.0.0.1:9222).
-# Does not start the app, does not touch Hermes Path CDP, and is a no-op if 9222 is already up.
-# Profile: %LOCALAPPDATA%\AzureInkbladeAutomationChrome  (last-used: Default)
-param()
+# Does not start the app, does not touch Hermes Path CDP, and is a no-op if 9222 is already up
+# and usable. Uses a dedicated user-data-dir (%LOCALAPPDATA%\AzureInkbladeAutomationChrome),
+# --profile-directory=Default, --no-first-run, and --no-default-browser-check so a normal
+# Start-menu Chrome cannot take over this instance.
+# If 9222 is up but only chrome://profile-picker is open, the helper may close THAT
+# automation-profile Chrome (command line contains AzureInkbladeAutomationChrome) and
+# relaunch it. It never touches Chrome processes that lack that user-data-dir (David's
+# normal Chrome). A close is also refused when the release worker is active or the
+# worker check errors, or when the reason is picker_recent (uptime under 10 minutes, or not
+# yet seen twice at least 60s apart). -DryRun decides and logs but never closes.
+param(
+  [switch]$DryRun
+)
 
 $ErrorActionPreference = "Stop"
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -11,6 +21,9 @@ $HelperProfile = Join-Path $env:LOCALAPPDATA "AzureInkbladeAutomationChrome"
 $ProfileDirectory = "Default"
 $LogDir = Join-Path $Root "grok-jobs"
 $LogPath = Join-Path $LogDir "chrome_helper_launch_log.json"
+$WatchPath = Join-Path $LogDir "chrome_helper_picker_watch.json"
+$PolicyPy = Join-Path $Root ".venv-gpu\Scripts\python.exe"
+if (-not (Test-Path $PolicyPy)) { $PolicyPy = "python" }
 
 function Write-Log([hashtable]$entry) {
   New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
@@ -21,7 +34,6 @@ function Write-Log([hashtable]$entry) {
       $parsed = Get-Content -Raw $LogPath | ConvertFrom-Json
       if ($null -ne $parsed) {
         foreach ($item in @($parsed)) {
-          # Skip the wrapped Count/value objects created by earlier ConvertTo-Json array bugs.
           $names = @()
           if ($item -is [System.Management.Automation.PSObject]) { $names = @($item.PSObject.Properties.Name) }
           elseif ($item -is [hashtable]) { $names = @($item.Keys) }
@@ -75,6 +87,120 @@ function Test-UsablePage {
   return @{ ok = $true; reason = "ready"; pages = $pages.Count; picker = $false }
 }
 
+function Get-ChromeProcessSnapshot {
+  $now = Get-Date
+  $rows = @()
+  foreach ($proc in @(Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" -ErrorAction SilentlyContinue)) {
+    $created = $null
+    if ($proc.CreationDate -is [datetime]) { $created = $proc.CreationDate }
+    elseif ($proc.CreationDate) {
+      try { $created = [Management.ManagementDateTimeConverter]::ToDateTime($proc.CreationDate) } catch { $created = $null }
+    }
+    $age = 0
+    if ($created) { $age = [Math]::Max(0, ($now - $created).TotalSeconds) }
+    $rows += @{
+      pid = [int]$proc.ProcessId
+      command_line = [string]$proc.CommandLine
+      running_seconds = [double]$age
+    }
+  }
+  return $rows
+}
+
+function Quote-Arg([string]$value) {
+  if ($value -match '[\s"]') { return '"' + ($value -replace '"','\"') + '"' }
+  return $value
+}
+
+function Get-HelperChromeArguments {
+  return @(
+    ("--user-data-dir=" + (Quote-Arg $HelperProfile)),
+    "--profile-directory=$ProfileDirectory",
+    "--remote-debugging-address=127.0.0.1",
+    "--remote-debugging-port=$ChromePort",
+    "--remote-allow-origins=*",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-background-mode",
+    ("--load-extension=" + (Quote-Arg $HelperDir))
+  )
+}
+
+function Start-HelperChrome {
+  param([string]$ChromeExe)
+  $argString = [string]::Join(" ", (Get-HelperChromeArguments))
+  Write-Host ("  Args:    {0}" -f $argString)
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $ChromeExe
+  $psi.Arguments = $argString
+  $psi.UseShellExecute = $true
+  $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Normal
+  [void][System.Diagnostics.Process]::Start($psi)
+}
+
+function Decide-ProfilePickerClose {
+  $snapshot = @(Get-ChromeProcessSnapshot)
+  $payload = @{
+    port_answers = $true
+    only_picker = $true
+    processes = $snapshot
+  } | ConvertTo-Json -Depth 6 -Compress
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $PolicyPy
+  $psi.Arguments = "-m tools.chrome_helper_policy --decide --watch `"$WatchPath`" --log `"$LogPath`""
+  $psi.WorkingDirectory = $Root
+  $psi.UseShellExecute = $false
+  $psi.RedirectStandardInput = $true
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $proc = New-Object System.Diagnostics.Process
+  $proc.StartInfo = $psi
+  try {
+    [void]$proc.Start()
+    $proc.StandardInput.Write($payload)
+    $proc.StandardInput.Close()
+    $stdout = $proc.StandardOutput.ReadToEnd()
+    $stderr = $proc.StandardError.ReadToEnd()
+    if (-not $proc.WaitForExit(120000)) {
+      try { $proc.Kill() } catch { }
+      return @{ allowClose = $false; reason = "worker_active"; pids = @(); workerCheckError = "policy_timeout"; policyStderr = $stderr }
+    }
+  } catch {
+    return @{ allowClose = $false; reason = "worker_active"; pids = @(); workerCheckError = "policy_exception:$($_.Exception.Message)" }
+  }
+  try {
+    $decision = $stdout | ConvertFrom-Json
+  } catch {
+    return @{ allowClose = $false; reason = "worker_active"; pids = @(); workerCheckError = "policy_json"; policyStdout = $stdout; policyStderr = $stderr }
+  }
+  return $decision
+}
+
+function Close-AllowedAutomationPids([object]$Decision) {
+  $closed = @()
+  $ids = @()
+  if ($Decision.pids) { $ids = @($Decision.pids) }
+  foreach ($pid in $ids) {
+    $id = 0
+    try { $id = [int]$pid } catch { continue }
+    if ($id -le 0) { continue }
+    # Re-check the live command line immediately before any close.
+    $live = Get-CimInstance Win32_Process -Filter "ProcessId=$id" -ErrorAction SilentlyContinue
+    if (-not $live) { continue }
+    if ([string]$live.CommandLine -notlike "*AzureInkbladeAutomationChrome*") {
+      Write-Host ("Refusing to close PID {0}: command line is not the automation profile." -f $id) -ForegroundColor Yellow
+      continue
+    }
+    if ($DryRun) { $closed += $id; continue }
+    # /T only after the command-line re-check; this is still only our user-data-dir process tree.
+    $killed = Start-Process -FilePath "taskkill.exe" -ArgumentList "/PID",$id,"/T","/F" -Wait -PassThru -WindowStyle Hidden
+    if ($killed.ExitCode -eq 0 -or -not (Get-Process -Id $id -ErrorAction SilentlyContinue)) {
+      $closed += $id
+    }
+  }
+  return $closed
+}
+
 $version = Test-CdpVersion
 if ($null -ne $version) {
   $page = Test-UsablePage
@@ -83,9 +209,40 @@ if ($null -ne $version) {
     Write-Log @{ action = "already_running"; ready = $true; browser = [string]$version.Browser; port = $ChromePort }
     exit 0
   }
-  Write-Host "Chrome is on 9222 but has no usable page ($($page.reason)). Not killing it. Select the automation profile if the picker is showing." -ForegroundColor Yellow
-  Write-Log @{ action = "already_running_unusable"; ready = $false; reason = $page.reason; port = $ChromePort }
-  exit 2
+  if ($page.reason -eq "profile_picker") {
+    Write-Host "Chrome is on 9222 but only the profile picker is open. Checking whether the automation profile may be relaunched." -ForegroundColor Yellow
+    $decision = Decide-ProfilePickerClose
+    $reason = [string]$decision.reason
+    $allow = [bool]$decision.allowClose
+    if (-not $allow) {
+      Write-Host ("Not closing any Chrome (reason={0}). David's normal Chrome is never touched." -f $reason) -ForegroundColor Yellow
+      Write-Log @{ action = "already_running_unusable"; ready = $false; reason = $page.reason; closeReason = $reason; port = $ChromePort; dryRun = [bool]$DryRun }
+      exit 2
+    }
+    $closed = Close-AllowedAutomationPids $decision
+    Write-Host ("Policy allowed close of automation profile-picker PIDs: {0} (dryRun={1})" -f (($closed -join ","), [bool]$DryRun))
+    if ($DryRun) {
+      Write-Log @{ action = "would_close_profile_picker"; ready = $false; reason = $reason; pids = $closed; port = $ChromePort; dryRun = $true }
+      exit 2
+    }
+    Write-Log @{ action = "closed_profile_picker"; ready = $false; reason = $reason; pids = $closed; port = $ChromePort }
+    $deadline = (Get-Date).AddSeconds(20)
+    while ((Get-Date) -lt $deadline) {
+      if ($null -eq (Test-CdpVersion)) { break }
+      Start-Sleep -Seconds 1
+    }
+    # Fall through and relaunch with --profile-directory=Default.
+  } else {
+    Write-Host "Chrome is on 9222 but has no usable page ($($page.reason)). Not killing it. Select the automation profile if the picker is showing." -ForegroundColor Yellow
+    Write-Log @{ action = "already_running_unusable"; ready = $false; reason = $page.reason; port = $ChromePort }
+    exit 2
+  }
+}
+
+if ($DryRun) {
+  Write-Host "Dry run: would launch the helper Chrome with a dedicated user-data-dir and --profile-directory=Default. Not starting it." -ForegroundColor Yellow
+  Write-Log @{ action = "would_launch"; ready = $false; dryRun = $true; port = $ChromePort }
+  exit 0
 }
 
 if (-not (Test-Path $HelperDir)) {
@@ -110,18 +267,8 @@ Write-Host ("Launching Automation Tool Chrome helper from {0}" -f $chromeExe) -F
 Write-Host ("  CDP:     127.0.0.1:{0}" -f $ChromePort)
 Write-Host ("  Profile: {0} ({1})" -f $HelperProfile, $ProfileDirectory)
 Write-Host ("  Ext:     {0}" -f $HelperDir)
-
-$cdpArgs = @(
-  "--user-data-dir=`"$HelperProfile`"",
-  "--profile-directory=$ProfileDirectory",
-  "--remote-debugging-address=127.0.0.1",
-  "--remote-debugging-port=$ChromePort",
-  "--remote-allow-origins=*",
-  "--disable-background-mode",
-  "--load-extension=`"$HelperDir`""
-)
 try {
-  Start-Process -FilePath $chromeExe -ArgumentList $cdpArgs -WindowStyle Normal | Out-Null
+  Start-HelperChrome -ChromeExe $chromeExe
 } catch {
   Write-Host ("ERROR: Failed to launch Chrome: {0}" -f $_.Exception.Message) -ForegroundColor Red
   Write-Log @{ action = "failed"; ready = $false; reason = "launch_exception"; error = $_.Exception.Message }

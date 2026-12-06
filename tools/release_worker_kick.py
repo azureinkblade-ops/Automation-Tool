@@ -165,11 +165,13 @@ def launch_chrome_helper(
 
 
 def helper_launcher_pins_default_profile(script_text: str) -> bool:
-    """True when the helper launch script selects the Default profile and does not kill a running Chrome."""
+    """True when the helper launch script uses the dedicated profile, Default, and default-browser guards."""
     text = str(script_text or "")
     has_default = 'ProfileDirectory = "Default"' in text and "--profile-directory=$ProfileDirectory" in text
-    no_kill = "Not killing it" in text
-    return has_default and no_kill
+    has_dir = "AzureInkbladeAutomationChrome" in text
+    has_handoff = "--no-first-run" in text and "--no-default-browser-check" in text
+    has_gate = "AzureInkbladeAutomationChrome" in text and "picker_recent" in text and "worker_active" in text
+    return has_default and has_dir and has_handoff and has_gate
 
 
 def wait_for_chrome_bridge(
@@ -365,8 +367,8 @@ def kick(
         )
 
     def launch_helper_if_port_down(prefix: str) -> None:
-        """If 9222 does not answer, run the helper launcher once and record its exit code."""
-        if bridge_port_fn():
+        """If 9222 is down or not usable (profile-picker only), run the helper launcher once and record its exit code."""
+        if bridge_usable_fn():
             return
         launched = helper_launch_fn() or {}
         entry[f"{prefix}Launched"] = True

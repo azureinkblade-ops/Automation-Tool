@@ -374,31 +374,36 @@ def test_launch_timeout_is_logged_and_still_waits_without_post_if_down():
 
 def test_only_bridge_refusal_launches_helper_once_before_retry_if_port_down():
     launches = []
-    # First usable check (kick start) is True so we POST without launching; after refusal the port is down.
-    usable_calls = {"n": 0}
-    port_calls = {"n": 0}
+    posts_seen = {"n": 0}
 
     def usable():
-        usable_calls["n"] += 1
-        # start wait: up; retry wait: up after launch
-        return True
+        if posts_seen["n"] == 0:
+            return True
+        return len(launches) > 0
 
-    def port():
-        port_calls["n"] += 1
-        # first (kick start) up; second (before retry) down
-        return port_calls["n"] == 1
+    def get():
+        if posts_seen["n"] == 0:
+            return PENDING
+        return {"counts": {"pending": 5}, "runtime": {"running": True, "attempted": 1}}
 
-    result, posts, _ = run(
-        PENDING,
-        posts_queue=[PREFLIGHT_REFUSED, PREFLIGHT_OK],
-        after={"counts": {"pending": 5}, "runtime": {"running": True, "attempted": 1}},
-        ready_fn=usable,
-        port_ready_fn=port,
-        launches=launches,
-        launch_exit=0,
+    def post():
+        posts_seen["n"] += 1
+        if posts_seen["n"] == 1:
+            return PREFLIGHT_REFUSED
+        return PREFLIGHT_OK
+
+    result = rk.kick(
+        get_status_fn=get,
+        post_start_fn=post,
+        log_fn=lambda e: None,
+        simulate_fn=lambda: {},
+        now_fn=lambda: "T",
         sleep_fn=lambda s: None,
         settle_seconds=0,
+        usable_fn=usable,
+        launch_fn=lambda: (launches.append(1) or {"exitCode": 0, "timedOut": False, "error": ""}),
     )
+    posts = [1] * posts_seen["n"]
     assert posts == [1, 1]
     assert launches == [1]
     assert result.get("bridgeRetry") is True
@@ -456,7 +461,7 @@ def test_only_bridge_refusal_stays_failed_without_second_post_if_retry_launch_st
     assert rk.kick_exit_code(result) == 2
 
 
-def test_profile_picker_only_is_not_usable_and_does_not_launch_or_post():
+def test_profile_picker_only_is_not_usable_and_does_not_post():
     launches = []
     clock = {"t": 0.0}
 
@@ -473,8 +478,8 @@ def test_profile_picker_only_is_not_usable_and_does_not_launch_or_post():
         wait_seconds=45,
         poll_seconds=15,
     )
-    assert posts == [] and launches == []
-    assert result.get("helperLaunched") is not True
+    assert posts == []
+    assert launches == [1] and result.get("helperLaunched") is True
     assert result["reason"] == "preflight_failed" and rk.kick_exit_code(result) == 2
 
 
