@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -31,9 +32,22 @@ def run(status, **kw):
     started = kw.pop("started", None)
     after = kw.pop("after", None)
     posts_queue = kw.pop("posts_queue", None)
+    launch_exit = kw.pop("launch_exit", 0)
+    launch_timed_out = kw.pop("launch_timed_out", False)
+    launches = kw.pop("launches", None)
     get, post, logs, posts = _fake(status, started, after, posts_queue)
     kw.setdefault("ready_fn", lambda: True)
     kw.setdefault("sleep_fn", lambda s: None)
+    if "launch_fn" not in kw:
+        def _launch():
+            if launches is not None:
+                launches.append(1)
+            return {
+                "exitCode": None if launch_timed_out else launch_exit,
+                "timedOut": bool(launch_timed_out),
+                "error": "timeout" if launch_timed_out else "",
+            }
+        kw["launch_fn"] = _launch
     result = rk.kick(get_status_fn=get, post_start_fn=post, log_fn=logs.append,
                      simulate_fn=lambda: {"wouldClaim": None}, now_fn=lambda: "T", **kw)
     return result, posts, logs
@@ -203,7 +217,9 @@ def test_waits_for_bridge_before_post():
         settle_seconds=0,
     )
     assert posts == [1] and result["action"] == "started"
-    assert sleeps == [15, 15, 0] and state["n"] == 3
+    # port-down check consumes the first ready() call, then wait polls twice until up; settle_seconds=0
+    assert sleeps == [15, 0] and state["n"] == 3
+    assert result.get("helperLaunched") is True
 
 
 def test_bridge_down_after_wait_exits_preflight_failed_without_post():
@@ -226,6 +242,9 @@ def test_bridge_down_after_wait_exits_preflight_failed_without_post():
     assert result["action"] == "not_started" and result["reason"] == "preflight_failed"
     assert result["preflightReady"] is False and result["preflightChecks"]["chromeBridge"] is False
     assert any("9222" in item and "45s" in item for item in result["preflightIssues"])
+    assert result.get("helperLaunched") is True
+    assert result.get("helperLaunchExit") == 0
+    assert any("helper launch exit code: 0" in item for item in result["preflightIssues"])
     assert rk.kick_exit_code(result) == 2
     assert sleeps == [15, 15, 15]
     assert logs == [result]
@@ -269,8 +288,10 @@ def test_dry_run_does_not_wait_for_bridge():
         calls["n"] += 1
         return False
 
-    result, posts, _ = run(PENDING, dry_run=True, ready_fn=ready)
+    launches = []
+    result, posts, _ = run(PENDING, dry_run=True, ready_fn=ready, launches=launches)
     assert posts == [] and result["action"] == "dry_run" and calls["n"] == 0
+    assert launches == [] and result.get("helperLaunched") is not True
 
 
 def test_issues_are_only_chrome_bridge_helper():
@@ -294,3 +315,240 @@ def test_kick_wrapper_is_crlf_and_imports_committed_main(tmp_path):
     done = subprocess.run([sys.executable, str(wrapper), "--help"], capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
     assert "dry-run" in done.stdout
+
+
+def test_already_up_does_not_launch_helper():
+    launches = []
+    result, posts, _ = run(PENDING, launches=launches, ready_fn=lambda: True)
+    assert posts == [1] and result["action"] == "started"
+    assert launches == [] and result.get("helperLaunched") is not True
+
+
+def test_port_down_launches_helper_then_waits_then_posts():
+    state = {"n": 0}
+    launches = []
+
+    def ready():
+        state["n"] += 1
+        return state["n"] >= 2
+
+    result, posts, _ = run(
+        PENDING,
+        ready_fn=ready,
+        launches=launches,
+        launch_exit=0,
+        sleep_fn=lambda s: None,
+        settle_seconds=0,
+        wait_seconds=300,
+        poll_seconds=15,
+        clock_fn=lambda: 0.0,
+    )
+    # clock stays 0 so wait_for_chrome_bridge only does the immediate ready check after launch
+    assert launches == [1]
+    assert result.get("helperLaunched") is True and result.get("helperLaunchExit") == 0
+    assert posts == [1] and result["action"] == "started"
+
+
+def test_launch_timeout_is_logged_and_still_waits_without_post_if_down():
+    launches = []
+    clock = {"t": 0.0}
+
+    def sleep(seconds):
+        clock["t"] += seconds
+
+    result, posts, _ = run(
+        PENDING,
+        ready_fn=lambda: False,
+        launches=launches,
+        launch_timed_out=True,
+        sleep_fn=sleep,
+        clock_fn=lambda: clock["t"],
+        wait_seconds=45,
+        poll_seconds=15,
+    )
+    assert launches == [1] and posts == []
+    assert result["reason"] == "preflight_failed" and rk.kick_exit_code(result) == 2
+    assert result.get("helperLaunchTimedOut") is True
+    assert any("helper launch timed out" in item for item in result["preflightIssues"])
+
+
+def test_only_bridge_refusal_launches_helper_once_before_retry_if_port_down():
+    launches = []
+    # First usable check (kick start) is True so we POST without launching; after refusal the port is down.
+    usable_calls = {"n": 0}
+    port_calls = {"n": 0}
+
+    def usable():
+        usable_calls["n"] += 1
+        # start wait: up; retry wait: up after launch
+        return True
+
+    def port():
+        port_calls["n"] += 1
+        # first (kick start) up; second (before retry) down
+        return port_calls["n"] == 1
+
+    result, posts, _ = run(
+        PENDING,
+        posts_queue=[PREFLIGHT_REFUSED, PREFLIGHT_OK],
+        after={"counts": {"pending": 5}, "runtime": {"running": True, "attempted": 1}},
+        ready_fn=usable,
+        port_ready_fn=port,
+        launches=launches,
+        launch_exit=0,
+        sleep_fn=lambda s: None,
+        settle_seconds=0,
+    )
+    assert posts == [1, 1]
+    assert launches == [1]
+    assert result.get("bridgeRetry") is True
+    assert result.get("retryHelperLaunched") is True and result.get("retryHelperLaunchExit") == 0
+    assert result.get("helperLaunched") is not True
+    assert result["action"] == "started" and rk.kick_exit_code(result) == 0
+
+
+def test_only_bridge_refusal_stays_failed_without_second_post_if_retry_launch_still_down():
+    launches = []
+    clock = {"t": 0.0}
+    posts_seen = {"n": 0}
+
+    def sleep(seconds):
+        clock["t"] += seconds
+
+    def port():
+        # Up at kick start (before any POST); down when we consider the retry.
+        return posts_seen["n"] == 0
+
+    def usable():
+        return posts_seen["n"] == 0
+
+    def get():
+        if posts_seen["n"] == 0:
+            return PENDING
+        return {"counts": {"pending": 5}, "runtime": {"running": False}}
+
+    def post():
+        posts_seen["n"] += 1
+        if posts_seen["n"] == 1:
+            return PREFLIGHT_REFUSED
+        raise AssertionError("second POST must not run when the retry wait stays down")
+
+    result = rk.kick(
+        get_status_fn=get,
+        post_start_fn=post,
+        log_fn=lambda e: None,
+        simulate_fn=lambda: {},
+        now_fn=lambda: "T",
+        sleep_fn=sleep,
+        clock_fn=lambda: clock["t"],
+        port_ready_fn=port,
+        usable_fn=usable,
+        launch_fn=lambda: (launches.append(1) or {"exitCode": 2, "timedOut": False, "error": ""}),
+        wait_seconds=45,
+        poll_seconds=15,
+        settle_seconds=0,
+    )
+    assert posts_seen["n"] == 1
+    assert launches == [1]
+    assert result["reason"] == "preflight_failed" and result.get("bridgeRetry") is True
+    assert result.get("retryHelperLaunched") is True and result.get("retryHelperLaunchExit") == 2
+    assert any("retry helper launch exit code: 2" in item for item in result["preflightIssues"])
+    assert rk.kick_exit_code(result) == 2
+
+
+def test_profile_picker_only_is_not_usable_and_does_not_launch_or_post():
+    launches = []
+    clock = {"t": 0.0}
+
+    def sleep(seconds):
+        clock["t"] += seconds
+
+    result, posts, _ = run(
+        PENDING,
+        port_ready_fn=lambda: True,
+        ready_fn=lambda: False,
+        launches=launches,
+        sleep_fn=sleep,
+        clock_fn=lambda: clock["t"],
+        wait_seconds=45,
+        poll_seconds=15,
+    )
+    assert posts == [] and launches == []
+    assert result.get("helperLaunched") is not True
+    assert result["reason"] == "preflight_failed" and rk.kick_exit_code(result) == 2
+
+
+class _FakeHttp:
+    def __init__(self, body, status=200):
+        self.status = status
+        self._body = body if isinstance(body, bytes) else body.encode("utf-8")
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+def test_chrome_bridge_usable_rejects_profile_picker_only(monkeypatch):
+    def urlopen(url, timeout=2.0):
+        if "/json/list" in str(url):
+            return _FakeHttp('[{"type":"page","url":"chrome://profile-picker"}]')
+        return _FakeHttp("{}", status=200)
+
+    monkeypatch.setattr(rk.urllib.request, "urlopen", urlopen)
+    assert rk.chrome_bridge_ready() is True
+    assert rk.chrome_bridge_usable() is False
+
+
+def test_chrome_bridge_usable_accepts_a_non_picker_page(monkeypatch):
+    def urlopen(url, timeout=2.0):
+        if "/json/list" in str(url):
+            return _FakeHttp(
+                '[{"type":"page","url":"chrome://profile-picker"},'
+                '{"type":"page","url":"https://www.patreon.com/posts"}]'
+            )
+        return _FakeHttp("{}", status=200)
+
+    monkeypatch.setattr(rk.urllib.request, "urlopen", urlopen)
+    assert rk.chrome_bridge_usable() is True
+
+
+def test_launch_helper_is_hidden_timed_and_pins_default_profile(tmp_path):
+    captured = {}
+
+    def fake_run(**kwargs):
+        captured.update(kwargs)
+        class Done:
+            returncode = 0
+        return Done()
+
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    launcher = scripts / "launch_chrome_helper.ps1"
+    launcher.write_text('$ProfileDirectory = "Default"\n--profile-directory=$ProfileDirectory\n', encoding="utf-8")
+    result = rk.launch_chrome_helper(root=tmp_path, timeout_seconds=45, run_fn=fake_run)
+    assert result["exitCode"] == 0 and result["timedOut"] is False
+    cmd = captured["args"]
+    assert cmd[0] == "powershell.exe"
+    assert "-WindowStyle" in cmd and "Hidden" in cmd
+    assert "-File" in cmd and str(launcher) in cmd
+    assert captured["timeout"] == 45
+    assert captured.get("stdin") is not None
+    source = Path(rk.__file__).resolve().parents[1] / "scripts" / "launch_chrome_helper.ps1"
+    assert rk.helper_launcher_pins_default_profile(source.read_text(encoding="utf-8"))
+
+
+def test_launch_helper_timeout_is_recorded(tmp_path):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "launch_chrome_helper.ps1").write_text("placeholder", encoding="utf-8")
+
+    def boom(**kwargs):
+        raise rk.subprocess.TimeoutExpired(cmd=kwargs.get("args"), timeout=kwargs.get("timeout"))
+
+    result = rk.launch_chrome_helper(root=tmp_path, timeout_seconds=5, run_fn=boom)
+    assert result["timedOut"] is True and result["exitCode"] is None and result["error"] == "timeout"

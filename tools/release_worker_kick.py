@@ -19,6 +19,7 @@ import argparse
 import json
 import os
 import shutil
+import subprocess
 import sqlite3
 import sys
 import tempfile
@@ -36,6 +37,10 @@ BRIDGE_POLL_SECONDS = 15.0
 LOG_PATH = ROOT / "grok-jobs" / "release_worker_kick_log.json"
 LOG_KEEP = 300
 SETTLE_SECONDS = 6.0
+LAUNCHER_SCRIPT = Path("scripts") / "launch_chrome_helper.ps1"
+LAUNCHER_TIMEOUT_SECONDS = 90.0
+CREATE_NO_WINDOW = 0x08000000
+PROFILE_PICKER_PREFIX = "chrome://profile-picker"
 
 KICK_WRAPPER_SOURCE = "\n".join([
     '"""Thin entry point for the AzureInkbladeReleaseWorker task. Implementation: tools/release_worker_kick.py."""',
@@ -91,6 +96,80 @@ def chrome_bridge_ready(url: str = CHROME_BRIDGE_URL, timeout: float = 2.0) -> b
             return 200 <= status < 500
     except (urllib.error.URLError, TimeoutError, OSError, ValueError):
         return False
+
+
+def chrome_bridge_usable(url: str = CHROME_BRIDGE_URL, timeout: float = 2.0) -> bool:
+    """True when 9222 answers and has a real page, not only chrome://profile-picker. Never reads cookies or storage."""
+    if not chrome_bridge_ready(url, timeout=timeout):
+        return False
+    try:
+        list_url = url.rstrip("/") + "/json/list"
+        with urllib.request.urlopen(list_url, timeout=timeout) as response:
+            targets = json.loads(response.read().decode("utf-8"))
+        if not isinstance(targets, list):
+            return False
+        return any(
+            isinstance(target, dict)
+            and str(target.get("type") or "") == "page"
+            and not str(target.get("url") or "").startswith(PROFILE_PICKER_PREFIX)
+            for target in targets
+        )
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError):
+        return False
+
+
+def launch_chrome_helper(
+    *,
+    root: Path = ROOT,
+    timeout_seconds: float = LAUNCHER_TIMEOUT_SECONDS,
+    run_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Run scripts/launch_chrome_helper.ps1 hidden, with a timeout. Record only the exit code. Never reads cookies.
+
+    The launcher itself pins --profile-directory=Default and will not kill an existing Chrome (including a
+    profile-picker window). This function does not start a release.
+    """
+    launcher = Path(root) / LAUNCHER_SCRIPT
+    result: dict[str, Any] = {"exitCode": None, "timedOut": False, "error": ""}
+    if not launcher.is_file():
+        result["error"] = "launcher_missing"
+        return result
+    cmd = [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy", "Bypass",
+        "-WindowStyle", "Hidden",
+        "-File",
+        str(launcher),
+    ]
+    kwargs: dict[str, Any] = {
+        "args": cmd,
+        "timeout": float(timeout_seconds),
+        "capture_output": True,
+        "stdin": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = CREATE_NO_WINDOW
+    runner = run_fn or subprocess.run
+    try:
+        done = runner(**kwargs)
+    except subprocess.TimeoutExpired:
+        result["timedOut"] = True
+        result["error"] = "timeout"
+        return result
+    except OSError as exc:
+        result["error"] = f"launch_failed:{type(exc).__name__}"
+        return result
+    result["exitCode"] = int(getattr(done, "returncode", 1) or 0)
+    return result
+
+
+def helper_launcher_pins_default_profile(script_text: str) -> bool:
+    """True when the helper launch script selects the Default profile and does not kill a running Chrome."""
+    text = str(script_text or "")
+    has_default = 'ProfileDirectory = "Default"' in text and "--profile-directory=$ProfileDirectory" in text
+    no_kill = "Not killing it" in text
+    return has_default and no_kill
 
 
 def wait_for_chrome_bridge(
@@ -250,12 +329,23 @@ def kick(
     settle_seconds: float = SETTLE_SECONDS,
     now_fn: Callable[[], str] = lambda: time.strftime("%Y-%m-%d %H:%M:%S"),
     ready_fn: Callable[[], bool] | None = None,
+    port_ready_fn: Callable[[], bool] | None = None,
+    usable_fn: Callable[[], bool] | None = None,
+    launch_fn: Callable[[], dict[str, Any]] | None = None,
     wait_seconds: float = BRIDGE_WAIT_SECONDS,
     poll_seconds: float = BRIDGE_POLL_SECONDS,
     clock_fn: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
     entry: dict[str, Any] = {"at": now_fn(), "dryRun": bool(dry_run), "action": "", "reason": ""}
-    bridge_ready_fn = chrome_bridge_ready if ready_fn is None else ready_fn
+    # ready_fn stays the wait/POST predicate for tests. Production waits for a usable (non-picker) page.
+    # Launch only when the debug port itself does not answer — never kill or replace an existing window.
+    if ready_fn is None:
+        bridge_usable_fn = usable_fn or chrome_bridge_usable
+        bridge_port_fn = port_ready_fn or chrome_bridge_ready
+    else:
+        bridge_usable_fn = usable_fn or ready_fn
+        bridge_port_fn = port_ready_fn or ready_fn
+    helper_launch_fn = launch_fn or launch_chrome_helper
 
     def finish(action: str, reason: str, **extra: Any) -> dict[str, Any]:
         entry.update(action=action, reason=reason, **extra)
@@ -267,12 +357,25 @@ def kick(
 
     def wait_for_bridge() -> bool:
         return wait_for_chrome_bridge(
-            ready_fn=bridge_ready_fn,
+            ready_fn=bridge_usable_fn,
             sleep_fn=sleep_fn,
             wait_seconds=wait_seconds,
             poll_seconds=poll_seconds,
             clock_fn=clock_fn,
         )
+
+    def launch_helper_if_port_down(prefix: str) -> None:
+        """If 9222 does not answer, run the helper launcher once and record its exit code."""
+        if bridge_port_fn():
+            return
+        launched = helper_launch_fn() or {}
+        entry[f"{prefix}Launched"] = True
+        if "exitCode" in launched:
+            entry[f"{prefix}LaunchExit"] = launched.get("exitCode")
+        if launched.get("timedOut"):
+            entry[f"{prefix}LaunchTimedOut"] = True
+        if launched.get("error"):
+            entry[f"{prefix}LaunchError"] = str(launched.get("error"))[:200]
 
     try:
         status = get_status_fn()
@@ -291,14 +394,21 @@ def kick(
     if dry_run:
         sim = simulate_fn()
         return finish("dry_run", "would_post_start", pending=pending, **sim)
+    launch_helper_if_port_down("helper")
     if not wait_for_bridge():
         msg = _bridge_down_message(wait_seconds)
+        issues = [msg]
+        if entry.get("helperLaunched"):
+            if entry.get("helperLaunchTimedOut"):
+                issues.append("helper launch timed out")
+            elif "helperLaunchExit" in entry:
+                issues.append(f"helper launch exit code: {entry.get('helperLaunchExit')}")
         return finish(
             "not_started",
             "preflight_failed",
             pending=pending,
             preflightReady=False,
-            preflightIssues=[msg],
+            preflightIssues=issues,
             preflightChecks={"chromeBridge": False},
             preflightBrowser=msg,
             bridgeWaited=True,
@@ -321,11 +431,33 @@ def kick(
     )
     if (not started.get("started")) and refused and issues_are_only_chrome_bridge(issues, checks):
         entry["bridgeRetry"] = True
+        launch_helper_if_port_down("retryHelper")
         if wait_for_bridge():
             try:
                 started = post_start_fn()
             except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
                 return finish("error", "start_failed", error=str(exc)[:200], pending=pending, bridgeRetry=True)
+        else:
+            msg = _bridge_down_message(wait_seconds)
+            issues = list(issues) + [msg]
+            if entry.get("retryHelperLaunched"):
+                if entry.get("retryHelperLaunchTimedOut"):
+                    issues.append("retry helper launch timed out")
+                elif "retryHelperLaunchExit" in entry:
+                    issues.append(f"retry helper launch exit code: {entry.get('retryHelperLaunchExit')}")
+            return finish(
+                "not_started",
+                "preflight_failed",
+                pending=pending,
+                alreadyRunning=False,
+                nothingClaimable=False,
+                preflightReady=False,
+                preflightIssues=issues,
+                preflightChecks={"chromeBridge": False, **{k: v for k, v in checks.items() if k != "chromeBridge"}},
+                preflightBrowser=msg,
+                bridgeRetry=True,
+                bridgeWaited=True,
+            )
     attempted = None
     if started.get("started"):
         sleep_fn(settle_seconds)
