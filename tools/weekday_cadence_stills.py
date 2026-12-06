@@ -397,8 +397,8 @@ def cadence_clip_structured_intent(still: Path) -> tuple[str, str, str]:
     from tools.wan_clip_profile import (
         HOLD_INTENT_MISSING,
         PROFILE_INTENT_MISSING,
+        canonical_clip_intent,
         classify_wan_profile,
-        static_subject_kind,
         structured_fields_from_mapping,
     )
     from tools.weekday_cadence_media import depiction_from_still
@@ -428,26 +428,22 @@ def cadence_clip_structured_intent(still: Path) -> tuple[str, str, str]:
     fields = structured_fields_from_mapping(data)
     character_id = fields["character_id"] or "n/a"
     asset_role = fields["asset_role"]
-    kind = static_subject_kind(
-        intent=fields["intent"] or depiction_from_still(image),
-        character_id=character_id,
-        asset_role=asset_role,
-        depicted_characters=fields["depicted_characters"],
-    )
+    # depiction_from_still reads the identity sidecar (structured), never prompt wording.
+    structured_intent = fields["intent"] or depiction_from_still(image)
     profile = classify_wan_profile(
-        intent=fields["intent"] or depiction_from_still(image),
+        intent=structured_intent,
         character_id=character_id,
         asset_role=asset_role,
         depicted_characters=fields["depicted_characters"],
     )
     if profile == PROFILE_INTENT_MISSING:
         return HOLD_INTENT_MISSING, character_id, asset_role
-    if kind == "release":
-        intent = "RELEASE"
-    elif kind == "character":
-        intent = "CHARACTER"
-    else:
-        intent = "INTENT_NO"
+    intent = canonical_clip_intent(
+        intent=structured_intent,
+        character_id=character_id,
+        asset_role=asset_role,
+        depicted_characters=fields["depicted_characters"],
+    )
     return intent, character_id, asset_role
 
 

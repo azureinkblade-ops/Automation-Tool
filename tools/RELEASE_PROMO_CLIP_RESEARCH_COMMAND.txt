@@ -1,11 +1,19 @@
 Research only — this --run command may start ComfyUI through start_comfyui_wan.bat
 if a clip job actually runs. Do not run it from a session that must not use the GPU.
 
-The current social-posts\release-sf-127 still (SF_127_release.png) has no kohya
-v2provenance sidecar, so a first --dry-run is expected to fail closed with
-KOHYA_SIDECAR_MISSING. After a kohya-pinned still is in that folder (output_sha256
-matching the still bytes, lora_sha256 one of the two kohya pins), run the same
-folder with --run.
+SF-127 visual failure (empty stairs-and-pillar still + static-subject "same person
+in the same pose") invented a woman walking in around frame 18. The rejected clip
+was removed from the pack. After this SHA is on the worktree / hand-applied to
+live main, rerun from the kohya-pinned still that is still in the pack.
+
+The still is chosen from the unique pack file with a valid kohya sidecar
+(not legacy metadata.image). A scenery / RELEASE still with no depicted
+character uses the static-scene profile ("static scene, no people, no figures,
+subtle ambient motion, camera nearly still"). A depicted character still uses
+static-subject. Both profiles include people/person/figure walking in/extra
+person/new character in the negatives. Missing structured intent still holds
+INTENT_MISSING. Zero kohya stills hold KOHYA_SIDECAR_MISSING; more than one
+holds AMBIGUOUS_STILL and never guesses. --dry-run reports the chosen profile.
 
 From the Automation Tool root, using the GPU venv:
 
@@ -15,9 +23,11 @@ From the Automation Tool root, using the GPU venv:
   .\.venv-gpu\Scripts\python.exe -m tools.build_release_promo_clip --folder "C:\Users\David\Documents\Automation tool\social-posts\release-sf-127" --run
 
 To use a different next-release chapter pack, change the --folder to
-social-posts\release-<abbr>-<chapter> (for example release-en-140). Optional:
+social-posts\release-<abbr>-<chapter> (for example release-en-140). Optional
+--still must resolve to a file inside that pack folder:
   --still "C:\path\inside\the\pack\still.png"
 
 --dry-run never starts ComfyUI. --run builds promo-video.mp4 via Wan 73f@24fps
-with the static-subject profile from structured intent, holds on INTENT_MISSING,
-and will not reuse a slideshow or banked still.
+from structured intent (static-scene or static-subject), holds on INTENT_MISSING,
+and will not reuse a slideshow or banked still. A clip hold is promoClipHold
+only and does not block still posting.

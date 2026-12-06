@@ -3,8 +3,11 @@
 Promo-video items and chapter-release pack media currently either use the
 legacy ffmpeg slideshow (make_video.py, 20 s stills) or have no motion clip
 at all. This module wires them to the same Wan 2.2 path as weekday clips:
-static-subject prompts from structured intent, INTENT_MISSING hold, the
-shared 2.9 s floor, and a kohya LoRA SHA pin on the source still.
+static-subject or static-scene prompts from structured intent, INTENT_MISSING
+hold, the shared 2.9 s floor, and a kohya LoRA SHA pin on the source still.
+Without --still, the unique pack still with a valid kohya sidecar is used;
+none holds KOHYA_SIDECAR_MISSING and more than one holds AMBIGUOUS_STILL.
+A failed clip is a clip-only promoClipHold and never blocks still posting.
 
 Fail closed: missing still, missing/corrupt intent, or a still whose sidecar
 is not a kohya pin never falls back to a slideshow, SVD-only default, or an
@@ -21,6 +24,7 @@ import argparse
 import json
 import os
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -120,52 +124,118 @@ def resolve_explicit_still(folder: Path, still: Path) -> tuple[Path | None, str]
         return None, "VIDEO_REQUIRED_MISSING:SOURCE_STILL_MISSING"
 
 
-def pick_source_still(folder: Path, metadata: Mapping[str, Any] | None = None) -> Path | None:
-    """Choose the release/promo still in the pack. Never a bank path."""
+def _pack_image_files(folder: Path) -> list[Path]:
+    """Image files that live in the pack folder, excluding identity-review artifacts."""
     folder = Path(folder)
-    metadata = metadata or _read_metadata(folder)
-    candidates: list[Path] = []
-    image = str(metadata.get("image") or "").strip()
-    if image:
-        candidates.append(Path(image))
-    for item in metadata.get("images") or []:
-        if str(item).strip():
-            candidates.append(Path(str(item)))
-    abbr = str(metadata.get("abbr") or "").strip()
-    chapter = str(metadata.get("chapter") or "").strip()
-    if abbr and chapter:
-        candidates.append(folder / f"{abbr}_{chapter}_release.png")
-        candidates.append(folder / f"{abbr.upper()}_{chapter}_release.png")
-        candidates.append(folder / f"{abbr.lower()}_{chapter}_release.png")
-    if folder.is_dir():
-        candidates.extend(sorted(folder.glob("*_release.png")))
-        candidates.extend(sorted(folder.glob("*-release.png")))
+    if not folder.is_dir():
+        return []
+    found: list[Path] = []
     seen: set[str] = set()
-    for path in candidates:
-        try:
-            resolved = path if path.is_absolute() else (folder / path)
-            if not resolved.is_file():
+    try:
+        root = folder.resolve()
+    except OSError:
+        return []
+    for pattern in ("*.png", "*.jpg", "*.jpeg", "*.webp"):
+        for cand in sorted(p for p in folder.glob(pattern) if p.is_file()):
+            if "identity-review" in cand.name.lower():
                 continue
-            resolved = resolved.resolve()
-            folder_resolved = folder.resolve()
-            # The still must live in this pack folder (no banked / daily reused pixels).
-            if folder_resolved not in resolved.parents and resolved.parent != folder_resolved:
+            try:
+                resolved = cand.resolve()
+            except OSError:
                 continue
-            if "identity-review" in resolved.name.lower():
+            if root not in resolved.parents and resolved.parent != root:
                 continue
             key = str(resolved)
             if key in seen:
                 continue
             seen.add(key)
-            return resolved
-        except OSError:
-            continue
-    return None
+            found.append(resolved)
+    return found
+
+
+def pack_stills_with_valid_kohya_sidecar(folder: Path) -> list[Path]:
+    """Pack stills whose kohya sidecar is present and valid. Never guesses."""
+    return [path for path in _pack_image_files(folder) if source_still_kohya_ok(path)[0]]
+
+
+def resolve_auto_source_still(folder: Path, metadata: Mapping[str, Any] | None = None) -> tuple[Path | None, str]:
+    """Without --still, prefer the unique pack still with a valid kohya sidecar.
+
+    Ignores legacy metadata.image. More than one valid sidecar -> AMBIGUOUS_STILL.
+    No pack images -> SOURCE_STILL_MISSING. No valid sidecar -> KOHYA_SIDECAR_MISSING,
+    or the specific kohya failure when there is exactly one pack still.
+    """
+    del metadata  # legacy metadata.image is never used to pick a still
+    images = _pack_image_files(folder)
+    valid: list[Path] = []
+    invalid: list[tuple[Path, str]] = []
+    for path in images:
+        ok, why = source_still_kohya_ok(path)
+        if ok:
+            valid.append(path)
+        else:
+            invalid.append((path, why))
+    if len(valid) == 1:
+        return valid[0], ""
+    if len(valid) > 1:
+        return None, "VIDEO_REQUIRED_MISSING:AMBIGUOUS_STILL"
+    if not images:
+        return None, "VIDEO_REQUIRED_MISSING:SOURCE_STILL_MISSING"
+    if len(images) == 1 and invalid:
+        return None, f"VIDEO_REQUIRED_MISSING:{invalid[0][1]}"
+    return None, "VIDEO_REQUIRED_MISSING:KOHYA_SIDECAR_MISSING"
+
+
+def pick_source_still(folder: Path, metadata: Mapping[str, Any] | None = None) -> Path | None:
+    """Choose the unique kohya-pinned pack still, or None. Never a bank path, never a guess."""
+    source, _why = resolve_auto_source_still(folder, metadata)
+    return source
 
 
 def _structured_intent(still: Path) -> tuple[str, str, str]:
     from tools.weekday_cadence_stills import cadence_clip_structured_intent
     return cadence_clip_structured_intent(still)
+
+
+def _clip_hold_result(
+    folder: Path,
+    meta: dict[str, Any],
+    video: Path,
+    hold_reason: str,
+    started: str,
+    finished: str,
+    source: Path | None = None,
+    result_obj: Any = None,
+) -> dict[str, Any]:
+    """Record a clip-only MEDIA_HOLD. Never blocks still posting or pack auto-publish."""
+    retire_promo_video(video)
+    meta.pop("motion_clip", None)
+    attempts = list(getattr(result_obj, "attempts", []) or []) if result_obj is not None else []
+    meta["promoClipHold"] = {
+        "status": "MEDIA_HOLD",
+        "reason": hold_reason,
+        "attempts": attempts,
+        "heldAt": finished,
+    }
+    vid = str(meta.get("video") or "").strip()
+    if vid:
+        try:
+            name = Path(vid).name
+        except (OSError, ValueError):
+            name = vid
+        if name in {OUTPUT_NAME, LEGACY_NAME}:
+            meta["video"] = ""
+    _write_metadata(folder, meta)
+    return {
+        "script": "build_release_promo_clip",
+        "output": str(video),
+        "created": False,
+        "media_hold": True,
+        "message": hold_reason,
+        "source_still": str(source) if source else "",
+        "started_at": started,
+        "finished_at": finished,
+    }
 
 
 def build_release_promo_clip(
@@ -190,6 +260,9 @@ def build_release_promo_clip(
     cfg = cvw.ChapterVideoConfig.from_env({})
     result_obj = None
     hold_reason = ""
+    intent = ""
+    character_id = ""
+    asset_role = ""
 
     source = None
     if still is not None:
@@ -197,9 +270,9 @@ def build_release_promo_clip(
         if source is None:
             hold_reason = still_why
     else:
-        source = pick_source_still(folder, meta)
+        source, still_why = resolve_auto_source_still(folder, meta)
         if source is None or not Path(source).is_file():
-            hold_reason = "VIDEO_REQUIRED_MISSING:SOURCE_STILL_MISSING"
+            hold_reason = still_why or "VIDEO_REQUIRED_MISSING:SOURCE_STILL_MISSING"
     if not hold_reason and source is not None and Path(source).is_file():
         source = Path(source)
         kohya_ok, kohya_why = source_still_kohya_ok(source)
@@ -253,76 +326,28 @@ def build_release_promo_clip(
 
     finished = (now_fn or (lambda: time.strftime("%Y-%m-%d %H:%M:%S")))()
     if hold_reason:
-        retire_promo_video(video)
-        meta.pop("motion_clip", None)
-        meta["mediaHold"] = {
-            "status": "MEDIA_HOLD",
-            "reason": hold_reason,
-            "attempts": list(getattr(result_obj, "attempts", []) or []),
-            "heldAt": finished,
-            "stillPostingBlocked": True,
-        }
-        meta["video"] = ""
-        meta["duration"] = 0.0
-        meta["videoNeedsRebuild"] = True
-        _write_metadata(folder, meta)
-        return {
-            "script": "build_release_promo_clip",
-            "output": str(video),
-            "created": False,
-            "media_hold": True,
-            "message": hold_reason,
-            "source_still": str(source) if source else "",
-            "started_at": started,
-            "finished_at": finished,
-        }
+        return _clip_hold_result(folder, meta, video, hold_reason, started, finished, source, result_obj)
 
     if result_obj is None or not str(getattr(result_obj, "asset_path", "") or "").strip():
         hold_reason = "VIDEO_REQUIRED_MISSING:CLIP_ASSET_PATH_MISSING"
-        retire_promo_video(video)
-        meta.pop("motion_clip", None)
-        meta["mediaHold"] = {
-            "status": "MEDIA_HOLD",
-            "reason": hold_reason,
-            "attempts": list(getattr(result_obj, "attempts", []) or []),
-            "heldAt": finished,
-            "stillPostingBlocked": True,
-        }
-        meta["video"] = ""
-        meta["duration"] = 0.0
-        meta["videoNeedsRebuild"] = True
-        _write_metadata(folder, meta)
-        return {
-            "script": "build_release_promo_clip",
-            "output": str(video),
-            "created": False,
-            "media_hold": True,
-            "message": hold_reason,
-            "source_still": str(source) if source else "",
-            "started_at": started,
-            "finished_at": finished,
-        }
+        return _clip_hold_result(folder, meta, video, hold_reason, started, finished, source, result_obj)
     retire_promo_video(video)
     tmp = folder / (OUTPUT_NAME + ".tmp")
     shutil.copy2(result_obj.asset_path, tmp)
     if _sha256_file(tmp) != result_obj.asset_sha256:
         tmp.unlink(missing_ok=True)
         hold_reason = "VIDEO_REQUIRED_MISSING:CLIP_COPY_HASH_MISMATCH"
-        meta.pop("motion_clip", None)
-        meta["mediaHold"] = {"status": "MEDIA_HOLD", "reason": hold_reason, "heldAt": finished, "stillPostingBlocked": True}
-        meta["video"] = ""
-        _write_metadata(folder, meta)
-        return {
-            "script": "build_release_promo_clip",
-            "output": str(video),
-            "created": False,
-            "media_hold": True,
-            "message": hold_reason,
-            "started_at": started,
-            "finished_at": finished,
-        }
+        return _clip_hold_result(folder, meta, video, hold_reason, started, finished, source, result_obj)
     os.replace(tmp, video)
+    from tools.wan_clip_profile import classify_wan_profile
+
     meta.pop("mediaHold", None)
+    meta.pop("promoClipHold", None)
+    clip_profile = classify_wan_profile(
+        intent=intent,
+        character_id=character_id,
+        asset_role=asset_role,
+    )
     meta["motion_clip"] = {
         "asset_sha256": result_obj.asset_sha256,
         "backend": result_obj.backend_used,
@@ -339,7 +364,7 @@ def build_release_promo_clip(
         "builtAt": finished,
         "wiring_version": result_obj.wiring_version,
         "kind": "release_promo",
-        "profile": "static_subject",
+        "profile": clip_profile,
     }
     meta["video"] = str(video)
     meta["duration"] = result_obj.duration_seconds
@@ -369,11 +394,9 @@ def inspect_folder(folder: Path, *, still: Path | None = None) -> dict[str, Any]
     meta = _read_metadata(folder)
     if still is not None:
         source, still_why = resolve_explicit_still(folder, still)
-        outside = still_why.endswith("SOURCE_STILL_OUTSIDE_PACK")
     else:
-        source = pick_source_still(folder, meta)
-        still_why = "SOURCE_STILL_MISSING"
-        outside = False
+        source, still_why = resolve_auto_source_still(folder, meta)
+    short_why = still_why.split(":")[-1] if still_why else ""
     cfg = cvw.ChapterVideoConfig.from_env({})
     report: dict[str, Any] = {
         "folder": str(folder),
@@ -387,9 +410,10 @@ def inspect_folder(folder: Path, *, still: Path | None = None) -> dict[str, Any]
         "intent": "",
         "character_id": "",
         "asset_role": "",
+        "profile": "",
     }
     if source is None or not Path(source).is_file():
-        report["reason"] = "SOURCE_STILL_OUTSIDE_PACK" if outside else "SOURCE_STILL_MISSING"
+        report["reason"] = short_why or "SOURCE_STILL_MISSING"
         return report
     kohya_ok, kohya_why = source_still_kohya_ok(source)
     report["kohya_ok"] = kohya_ok
@@ -403,8 +427,111 @@ def inspect_folder(folder: Path, *, still: Path | None = None) -> dict[str, Any]
     if intent == HOLD_INTENT_MISSING:
         report["reason"] = HOLD_INTENT_MISSING
         return report
+    from tools.wan_clip_profile import classify_wan_profile
+    report["profile"] = classify_wan_profile(intent=intent, character_id=character_id, asset_role=asset_role)
     report["ready"] = True
     return report
+
+
+def run_release_promo_clip_job(
+    folder: Path,
+    *,
+    still: Path | None = None,
+    timeout: float = 900,
+    python_exe: str | None = None,
+    command: list[str] | None = None,
+    cwd: Path | None = None,
+) -> dict[str, Any]:
+    """Run ``python -m tools.build_release_promo_clip --run`` in a subprocess.
+
+    ``timeout`` kills the child (not ComfyUI). The caller should hold
+    ``HeavyJobLimiter.instance()`` around this so the limiter is released on timeout.
+    """
+    folder = Path(folder)
+    repo_root = Path(cwd) if cwd is not None else Path(__file__).resolve().parents[1]
+    if command is None:
+        py = python_exe or sys.executable
+        command = [str(py), "-m", "tools.build_release_promo_clip", "--folder", str(folder), "--run"]
+        if still is not None:
+            command.extend(["--still", str(still)])
+    try:
+        proc = subprocess.Popen(
+            command,
+            cwd=str(repo_root),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except OSError as exc:
+        return {
+            "created": False,
+            "media_hold": True,
+            "message": f"VIDEO_REQUIRED_MISSING:PROMO_CLIP_EXCEPTION:{type(exc).__name__}",
+            "killed": False,
+        }
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            proc.communicate(timeout=10)
+        except Exception:
+            pass
+        return {
+            "created": False,
+            "media_hold": True,
+            "message": "VIDEO_REQUIRED_MISSING:PROMO_CLIP_TIMEOUT",
+            "killed": True,
+            "pid": proc.pid,
+        }
+    payload: dict[str, Any] = {}
+    text = (stdout or "").strip()
+    if text:
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                payload = parsed
+        except ValueError:
+            payload = {"stdout": text[-2000:]}
+    if not payload:
+        payload = {
+            "created": proc.returncode == 0,
+            "media_hold": proc.returncode != 0,
+            "message": (stderr or "").strip()[-2000:] or f"exit {proc.returncode}",
+        }
+    payload.setdefault("killed", False)
+    return payload
+
+
+def attach_release_pack_promo_clip(
+    folder: Path,
+    *,
+    timeout: float = 900,
+    still: Path | None = None,
+    run_job: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Additive pack hook: run the Wan clip job and record a clip-only hold on failure.
+
+    Never sets stillPostingBlocked or pack-level mediaHold. The caller continues
+    to remember_chapter_revision / auto-publish regardless of this result.
+    """
+    folder = Path(folder)
+    job = run_job or run_release_promo_clip_job
+    result = job(folder, still=still, timeout=timeout)
+    if result.get("media_hold") or not result.get("created"):
+        meta = _read_metadata(folder)
+        if "promoClipHold" not in meta:
+            reason = str(result.get("message") or "VIDEO_REQUIRED_MISSING")
+            finished = str(result.get("finished_at") or time.strftime("%Y-%m-%d %H:%M:%S"))
+            meta["promoClipHold"] = {"status": "MEDIA_HOLD", "reason": reason, "heldAt": finished}
+            if "stillPostingBlocked" in meta.get("promoClipHold", {}):
+                meta["promoClipHold"].pop("stillPostingBlocked", None)
+            # Do not invent a pack-level mediaHold.
+            _write_metadata(folder, meta)
+        result = dict(result)
+        result["media_hold"] = True
+        result.setdefault("created", False)
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:

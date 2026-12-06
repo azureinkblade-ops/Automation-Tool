@@ -10,7 +10,10 @@
 # worker check errors, or when the reason is picker_recent (uptime under 10 minutes, or not
 # yet seen twice at least 60s apart). -DryRun decides and logs but never closes.
 param(
-  [switch]$DryRun
+  [switch]$DryRun,
+  [string]$FakeProcessJson = "",
+  [string]$FakeKillLog = "",
+  [switch]$SelfTestClose
 )
 
 $ErrorActionPreference = "Stop"
@@ -88,6 +91,18 @@ function Test-UsablePage {
 }
 
 function Get-ChromeProcessSnapshot {
+  if ($FakeProcessJson -and (Test-Path $FakeProcessJson)) {
+    $parsed = Get-Content -Raw $FakeProcessJson | ConvertFrom-Json
+    $rows = @()
+    foreach ($proc in @($parsed)) {
+      $rows += @{
+        pid = [int]$proc.pid
+        command_line = [string]$proc.command_line
+        running_seconds = [double]$(if ($null -ne $proc.running_seconds) { $proc.running_seconds } else { 0 })
+      }
+    }
+    return $rows
+  }
   $now = Get-Date
   $rows = @()
   foreach ($proc in @(Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" -ErrorAction SilentlyContinue)) {
@@ -176,22 +191,49 @@ function Decide-ProfilePickerClose {
   return $decision
 }
 
+function Get-ProcessCommandLineForClose([int]$ProcId) {
+  if ($FakeProcessJson -and (Test-Path $FakeProcessJson)) {
+    $parsed = Get-Content -Raw $FakeProcessJson | ConvertFrom-Json
+    foreach ($proc in @($parsed)) {
+      $candidateId = 0
+      try { $candidateId = [int]$proc.pid } catch { continue }
+      if ($candidateId -eq $ProcId) { return [string]$proc.command_line }
+    }
+    return $null
+  }
+  $live = Get-CimInstance Win32_Process -Filter "ProcessId=$ProcId" -ErrorAction SilentlyContinue
+  if (-not $live) { return $null }
+  return [string]$live.CommandLine
+}
+
+function Clear-PickerWatchFile {
+  if (Test-Path $WatchPath) {
+    Remove-Item $WatchPath -Force -ErrorAction SilentlyContinue
+  }
+}
+
 function Close-AllowedAutomationPids([object]$Decision) {
   $closed = @()
   $ids = @()
   if ($Decision.pids) { $ids = @($Decision.pids) }
-  foreach ($pid in $ids) {
+  foreach ($procId in $ids) {
     $id = 0
-    try { $id = [int]$pid } catch { continue }
+    try { $id = [int]$procId } catch { continue }
     if ($id -le 0) { continue }
-    # Re-check the live command line immediately before any close.
-    $live = Get-CimInstance Win32_Process -Filter "ProcessId=$id" -ErrorAction SilentlyContinue
-    if (-not $live) { continue }
-    if ([string]$live.CommandLine -notlike "*AzureInkbladeAutomationChrome*") {
+    # Re-check the command line immediately before any close. Never use $PID (automatic).
+    $commandLine = Get-ProcessCommandLineForClose $id
+    if ($null -eq $commandLine) { continue }
+    if ($commandLine -notlike "*AzureInkbladeAutomationChrome*") {
       Write-Host ("Refusing to close PID {0}: command line is not the automation profile." -f $id) -ForegroundColor Yellow
       continue
     }
     if ($DryRun) { $closed += $id; continue }
+    if ($FakeKillLog) {
+      $line = [string]$id + [Environment]::NewLine
+      [System.IO.File]::AppendAllText($FakeKillLog, $line)
+      $closed += $id
+      continue
+    }
     # /T only after the command-line re-check; this is still only our user-data-dir process tree.
     $killed = Start-Process -FilePath "taskkill.exe" -ArgumentList "/PID",$id,"/T","/F" -Wait -PassThru -WindowStyle Hidden
     if ($killed.ExitCode -eq 0 -or -not (Get-Process -Id $id -ErrorAction SilentlyContinue)) {
@@ -201,11 +243,33 @@ function Close-AllowedAutomationPids([object]$Decision) {
   return $closed
 }
 
+if ($SelfTestClose) {
+  if (-not $DryRun -and -not $FakeKillLog) {
+    Write-Host "SelfTestClose refused: require -DryRun or -FakeKillLog so no live Chrome is closed." -ForegroundColor Red
+    exit 1
+  }
+  if (-not $FakeProcessJson -or -not (Test-Path $FakeProcessJson)) {
+    Write-Host "SelfTestClose refused: -FakeProcessJson is required." -ForegroundColor Red
+    exit 1
+  }
+  $snapshot = @(Get-ChromeProcessSnapshot)
+  $ids = @()
+  foreach ($proc in $snapshot) { $ids += [int]$proc.pid }
+  $decision = @{ allowClose = $true; reason = "self_test"; pids = $ids }
+  $closed = Close-AllowedAutomationPids $decision
+  Write-Host ("SELF_TEST_CLOSE pids=" + ($closed -join ","))
+  exit 0
+}
+
 $version = Test-CdpVersion
+if ($null -eq $version) {
+  Clear-PickerWatchFile
+}
 if ($null -ne $version) {
   $page = Test-UsablePage
   if ($page.ok) {
     Write-Host ("Chrome helper already ready on 127.0.0.1:{0} ({1})" -f $ChromePort, $version.Browser) -ForegroundColor Green
+    Clear-PickerWatchFile
     Write-Log @{ action = "already_running"; ready = $true; browser = [string]$version.Browser; port = $ChromePort }
     exit 0
   }
@@ -234,6 +298,7 @@ if ($null -ne $version) {
     # Fall through and relaunch with --profile-directory=Default.
   } else {
     Write-Host "Chrome is on 9222 but has no usable page ($($page.reason)). Not killing it. Select the automation profile if the picker is showing." -ForegroundColor Yellow
+    Clear-PickerWatchFile
     Write-Log @{ action = "already_running_unusable"; ready = $false; reason = $page.reason; port = $ChromePort }
     exit 2
   }

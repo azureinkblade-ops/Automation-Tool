@@ -61,6 +61,36 @@ def automation_pids(processes: Sequence[Mapping[str, Any]], marker: str = AUTOMA
     return pids
 
 
+def command_line_is_main_browser(command_line: str) -> bool:
+    """True for the browser process itself (no Chrome --type=gpu-process/renderer/...)."""
+    compact = str(command_line or "")
+    return "--type=" not in compact.lower()
+
+
+def main_automation_browser_pid(processes: Sequence[Mapping[str, Any]], marker: str = AUTOMATION_USER_DATA_DIR_NAME) -> int | None:
+    """PID of our user-data-dir Chrome process that has no --type= flag.
+
+    Prefers a process that also advertises --remote-debugging-port=9222 when more than one matches.
+    """
+    mains: list[tuple[bool, int]] = []
+    for proc in processes or []:
+        if not is_automation_chrome_process(proc, marker):
+            continue
+        cmd = str(proc.get("command_line") or proc.get("CommandLine") or "")
+        if not command_line_is_main_browser(cmd):
+            continue
+        try:
+            pid = int(proc.get("pid") or proc.get("ProcessId") or 0)
+        except (TypeError, ValueError):
+            continue
+        if pid > 0:
+            mains.append(("9222" in cmd, pid))
+    if not mains:
+        return None
+    mains.sort(key=lambda item: (not item[0], item[1]))
+    return mains[0][1]
+
+
 def oldest_automation_uptime_seconds(processes: Sequence[Mapping[str, Any]], marker: str = AUTOMATION_USER_DATA_DIR_NAME) -> float | None:
     ages = []
     for proc in processes or []:
@@ -163,6 +193,20 @@ def save_picker_watch(path: Path, state: Mapping[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+def clear_picker_watch(path: Path) -> None:
+    """Drop the picker-watch file. Call when 9222 is down or a usable (non-picker-only) page is up."""
+    path = Path(path)
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    stale = path.with_suffix(".tmp")
+    try:
+        stale.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def decide_profile_picker_close(
     *,
     port_answers: bool,
@@ -198,6 +242,9 @@ def decide_profile_picker_close(
         decision["reason"] = REASON_NOT_OURS
         decision["pids"] = []
         return decision
+    if main_automation_browser_pid(processes) is None:
+        decision["reason"] = REASON_NOT_OURS
+        return decision
 
     try:
         probe = inspect_fn() if inspect_fn is not None else inspect_release_worker()
@@ -215,24 +262,27 @@ def decide_profile_picker_close(
 
     age = oldest_automation_uptime_seconds(processes)
     decision["runningSeconds"] = age
+    main_pid = main_automation_browser_pid(processes)
+    decision["mainPid"] = main_pid
     previous = dict(watch_state or {})
-    prev_pids = [int(p) for p in (previous.get("pids") or []) if str(p).strip().lstrip("-").isdigit()]
+    try:
+        prev_main = int(previous["mainPid"]) if previous.get("mainPid") is not None else None
+    except (TypeError, ValueError):
+        prev_main = None
     prev_ts = previous.get("firstPickerAt")
     try:
         prev_ts_f = float(prev_ts) if prev_ts is not None else None
     except (TypeError, ValueError):
         prev_ts_f = None
-    same_pids = prev_pids == ours
+    same_main = main_pid is not None and prev_main == main_pid
     aged_enough = age is not None and age >= float(min_uptime_seconds)
-    gap_ok = prev_ts_f is not None and same_pids and (now - prev_ts_f) >= float(min_gap_seconds)
+    gap_ok = prev_ts_f is not None and same_main and (now - prev_ts_f) >= float(min_gap_seconds)
 
     if not aged_enough or not gap_ok:
-        if not same_pids or prev_ts_f is None:
-            decision["watch"] = {"pids": list(ours), "firstPickerAt": now, "onlyPicker": True}
+        if not same_main or prev_ts_f is None:
+            decision["watch"] = {"mainPid": main_pid, "firstPickerAt": now, "onlyPicker": True}
         else:
-            decision["watch"] = dict(previous)
-            decision["watch"]["pids"] = list(ours)
-            decision["watch"]["onlyPicker"] = True
+            decision["watch"] = {"mainPid": main_pid, "firstPickerAt": prev_ts_f, "onlyPicker": True}
         decision["reason"] = REASON_PICKER_RECENT
         return decision
 

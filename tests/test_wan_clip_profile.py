@@ -9,7 +9,10 @@ from tools.wan_clip_profile import (
     HOLD_INTENT_MISSING,
     PROFILE_DEFAULT,
     PROFILE_INTENT_MISSING,
+    PROFILE_STATIC_SCENE,
     PROFILE_STATIC_SUBJECT,
+    WAN22_STATIC_SCENE_NEGATIVE,
+    WAN22_STATIC_SCENE_POSITIVE,
     WAN22_STATIC_SUBJECT_NEGATIVE,
     WAN22_STATIC_SUBJECT_POSITIVE,
     IntentMissingError,
@@ -48,7 +51,7 @@ def _resolve(**kwargs):
 
 def test_research_prompts_are_copied_exactly():
     assert WAN22_STATIC_SUBJECT_POSITIVE == RESEARCH_POS
-    assert WAN22_STATIC_SUBJECT_NEGATIVE == RESEARCH_NEG
+    assert WAN22_STATIC_SUBJECT_NEGATIVE.startswith(RESEARCH_NEG)
     assert "static" not in RESEARCH_NEG.lower()
     assert "still frame" not in RESEARCH_NEG.lower()
     assert "static" in DEFAULT_NEG and "still frame" in DEFAULT_NEG
@@ -56,7 +59,7 @@ def test_research_prompts_are_copied_exactly():
 
 def test_depicted_character_uses_static_subject_prompts():
     pos, neg, profile = _resolve(character_id="kai")
-    assert (pos, neg, profile) == (RESEARCH_POS, RESEARCH_NEG, PROFILE_STATIC_SUBJECT)
+    assert profile == PROFILE_STATIC_SUBJECT and pos == RESEARCH_POS and neg == WAN22_STATIC_SUBJECT_NEGATIVE
     pos, neg, profile = _resolve(depicted_characters=["Liang"])
     assert profile == PROFILE_STATIC_SUBJECT and pos == RESEARCH_POS
     pos, neg, profile = _resolve(intent="CHARACTER")
@@ -66,19 +69,20 @@ def test_depicted_character_uses_static_subject_prompts():
 
 
 def test_release_role_uses_static_subject_prompts():
-    pos, neg, profile = _resolve(asset_role="release still", intent="INTENT_NO")
-    assert (pos, neg, profile) == (RESEARCH_POS, RESEARCH_NEG, PROFILE_STATIC_SUBJECT)
-    assert static_subject_kind(asset_role="chapter release") == "release"
-    assert static_subject_kind(intent="RELEASE") == "release"
+    # A depicted character on a release still is still static-subject.
+    pos, neg, profile = _resolve(asset_role="release still", intent="RELEASE", character_id="jarek")
+    assert profile == PROFILE_STATIC_SUBJECT and pos == RESEARCH_POS
+    assert static_subject_kind(asset_role="chapter release", character_id="jarek") == "release"
+    assert static_subject_kind(intent="RELEASE", character_id="jarek") == "release"
     assert static_subject_kind(character_id="jarek") == "character"
-    assert uses_static_subject_profile(intent="release_promo")
+    assert uses_static_subject_profile(intent="release_promo", character_id="kai")
 
 
-def test_scenery_keeps_default_prompts():
+def test_scenery_uses_static_scene_prompts():
     pos, neg, profile = _resolve(asset_role="landscape", intent="INTENT_NO")
-    assert (pos, neg, profile) == (PLAN_POS, DEFAULT_NEG, PROFILE_DEFAULT)
+    assert (pos, neg, profile) == (WAN22_STATIC_SCENE_POSITIVE, WAN22_STATIC_SCENE_NEGATIVE, PROFILE_STATIC_SCENE)
     pos, neg, profile = _resolve(asset_role="environment background", intent="INTENT_NO")
-    assert profile == PROFILE_DEFAULT and "static" in neg and "still frame" in neg
+    assert profile == PROFILE_STATIC_SCENE and pos == WAN22_STATIC_SCENE_POSITIVE
     assert static_subject_kind(asset_role="scenery", intent="INTENT_NO") == ""
 
 
@@ -95,7 +99,7 @@ def test_profile_ignores_prompt_wording():
         intent="INTENT_NO",
         character_id="n/a",
     )
-    assert profile == PROFILE_DEFAULT and pos == PLAN_POS
+    assert profile == PROFILE_STATIC_SCENE and pos == WAN22_STATIC_SCENE_POSITIVE
     # Prompt is a landscape description; structured fields say this is a character clip.
     pos, neg, profile = _resolve(
         positive="wide establishing shot of a mountain valley at dusk",
@@ -110,7 +114,7 @@ def test_blank_ids_do_not_trigger_static_subject():
     assert not uses_static_subject_profile(character_id="N/A", intent="INTENT_NO")
     assert not uses_static_subject_profile(character_id="none", depicted_characters=["unknown"])
     pos, neg, profile = _resolve(intent="INTENT_NO", character_id="n/a")
-    assert profile == PROFILE_DEFAULT
+    assert profile == PROFILE_STATIC_SCENE
 
 
 def test_shared_duration_floor_is_2_9_and_aliased():
@@ -142,11 +146,11 @@ def test_shared_duration_floor_is_2_9_and_aliased():
 
     src = _src(source_character_intent="CHARACTER", source_character_id_or_na="kai")
     pos, neg, profile = resolve_wan22_motion_prompts({"positive_prompt": PLAN_POS}, src)
-    assert profile == PROFILE_STATIC_SUBJECT and pos == RESEARCH_POS and neg == RESEARCH_NEG
+    assert profile == PROFILE_STATIC_SUBJECT and pos == RESEARCH_POS and neg == WAN22_STATIC_SUBJECT_NEGATIVE
 
     src = _src(source_character_intent="INTENT_NO", source_character_id_or_na="n/a", asset_role="landscape")
     pos, neg, profile = resolve_wan22_motion_prompts({"positive_prompt": PLAN_POS}, src)
-    assert profile == PROFILE_DEFAULT and pos == PLAN_POS and neg == WAN22_DEFAULT_NEGATIVE
+    assert profile == PROFILE_STATIC_SCENE and pos == WAN22_STATIC_SCENE_POSITIVE
 
 
 def test_cadence_adapter_reads_structured_sidecar_not_prompt(tmp_path: Path):
@@ -195,9 +199,9 @@ def test_missing_or_corrupt_intent_fails_closed():
     assert profile == PROFILE_STATIC_SUBJECT and pos == RESEARCH_POS
     pos, neg, profile = _resolve(character_id="kai", intent="")
     assert profile == PROFILE_STATIC_SUBJECT
-    # Scenery with a valid no-character intent keeps the default; scenery without one does not.
+    # Scenery with a valid no-character intent uses static-scene; scenery without one holds.
     pos, neg, profile = _resolve(asset_role="landscape", intent="not_governed")
-    assert profile == PROFILE_DEFAULT
+    assert profile == PROFILE_STATIC_SCENE
     pos, neg, profile = _resolve(asset_role="landscape")
     assert profile == PROFILE_INTENT_MISSING
 
@@ -271,3 +275,28 @@ def test_produce_chapter_clip_holds_intent_missing_without_pipeline(tmp_path: Pa
     )
     assert res.outcome == MEDIA_HOLD and res.hold_reason == "INTENT_MISSING"
     assert res.asset_path is None
+
+
+def test_release_without_depicted_character_is_static_scene():
+    pos, neg, profile = _resolve(intent="RELEASE", character_id="n/a", asset_role="")
+    assert profile == PROFILE_STATIC_SCENE
+    assert pos == WAN22_STATIC_SCENE_POSITIVE
+    assert "same person in the same pose" not in pos
+    pos, neg, profile = _resolve(asset_role="release still", intent="RELEASE")
+    assert profile == PROFILE_STATIC_SCENE
+
+
+def test_people_negatives_are_on_static_scene_and_static_subject():
+    required = ["people", "person", "figure walking in", "extra person", "new character"]
+    for blob in (WAN22_STATIC_SCENE_NEGATIVE, WAN22_STATIC_SUBJECT_NEGATIVE):
+        low = blob.lower()
+        for term in required:
+            assert term in low
+    # Chosen from structured fields, never from a prompt that mentions a person.
+    pos, neg, profile = _resolve(
+        positive="same person in the same pose walking into frame",
+        intent="RELEASE",
+        character_id="n/a",
+        asset_role="release still",
+    )
+    assert profile == PROFILE_STATIC_SCENE and pos == WAN22_STATIC_SCENE_POSITIVE

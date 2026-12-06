@@ -3,13 +3,22 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import os
+import subprocess
+import sys
+import time
+
 from tools.build_release_promo_clip import (
     OUTPUT_NAME,
+    attach_release_pack_promo_clip,
     build_release_promo_clip,
     inspect_folder,
     pick_source_still,
+    run_release_promo_clip_job,
     source_still_kohya_ok,
 )
+from tools.concurrency import HeavyJobLimiter
+from tools.wan_clip_profile import PROFILE_STATIC_SCENE
 from tools.daily_pack_build import KOHYA_LORA_SHAS
 from tools.media_validity import MIN_SOCIAL_VIDEO_SECONDS
 from tools.wan_clip_profile import HOLD_INTENT_MISSING
@@ -83,7 +92,9 @@ def test_missing_still_fails_closed_and_retires_slideshow(tmp_path: Path):
     assert not leftover.exists()
     assert (folder / "promo-video.slideshow-legacy.mp4").is_file()
     meta = json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
-    assert meta["mediaHold"]["reason"].endswith("SOURCE_STILL_MISSING")
+    assert meta["promoClipHold"]["reason"].endswith("SOURCE_STILL_MISSING")
+    assert "mediaHold" not in meta
+    assert "stillPostingBlocked" not in meta.get("promoClipHold", {})
 
 
 def test_kohya_sidecar_required_and_sha_must_match(tmp_path: Path):
@@ -158,7 +169,9 @@ def test_release_intent_produces_wan_clip_and_writes_metadata(tmp_path: Path):
     meta = json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
     assert meta["motion_clip"]["kind"] == "release_promo"
     assert meta["motion_clip"]["backend"] == "wan_22"
+    assert meta["motion_clip"]["profile"] == PROFILE_STATIC_SCENE
     assert "mediaHold" not in meta
+    assert "promoClipHold" not in meta
 
 
 def test_banked_still_outside_folder_is_not_used(tmp_path: Path):
@@ -180,6 +193,7 @@ def test_inspect_dry_run_does_not_need_comfy(tmp_path: Path):
     assert report["ready"] is True
     assert report["frames"] == 73 and report["min_seconds"] == 2.9
     assert report["intent"] == "RELEASE"
+    assert report["profile"] == PROFILE_STATIC_SCENE
 
 
 def test_explicit_still_outside_pack_holds(tmp_path: Path):
@@ -220,4 +234,115 @@ def test_empty_asset_path_fails_closed_to_hold(tmp_path: Path):
     assert "CLIP_ASSET_PATH_MISSING" in result["message"]
     assert not leftover.exists()
     meta = json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
-    assert meta["mediaHold"]["reason"].endswith("CLIP_ASSET_PATH_MISSING")
+    assert meta["promoClipHold"]["reason"].endswith("CLIP_ASSET_PATH_MISSING")
+    assert "mediaHold" not in meta
+    assert "stillPostingBlocked" not in meta.get("promoClipHold", {})
+
+
+
+def test_prefers_unique_kohya_still_over_legacy_metadata_image(tmp_path: Path):
+    folder = tmp_path / "pack"
+    legacy = _png(folder / "legacy-metadata.png")
+    kohya = _png(folder / "SF_127_release.png")
+    _kohya_sidecar(kohya, intent="RELEASE", role="release still")
+    (folder / "metadata.json").write_text(json.dumps({"image": legacy.name, "abbr": "SF", "chapter": 127}), encoding="utf-8")
+    assert pick_source_still(folder) == kohya.resolve()
+    report = inspect_folder(folder)
+    assert report["ready"] is True
+    assert Path(report["still"]) == kohya.resolve()
+    assert report["profile"] == PROFILE_STATIC_SCENE
+
+
+def test_missing_kohya_sidecar_holds_and_does_not_use_metadata_image(tmp_path: Path):
+    folder = tmp_path / "pack"
+    still = _png(folder / "SF_127_release.png")
+    (folder / "metadata.json").write_text(json.dumps({"image": still.name}), encoding="utf-8")
+    called = {"n": 0}
+
+    def boom(*_a, **_k):
+        called["n"] += 1
+        raise AssertionError("must not produce without a kohya sidecar")
+
+    result = build_release_promo_clip(folder, produce_fn=boom, skip_comfy_guard=True)
+    assert result["media_hold"] and called["n"] == 0
+    assert "KOHYA_SIDECAR_MISSING" in result["message"]
+    report = inspect_folder(folder)
+    assert report["ready"] is False and report["reason"] == "KOHYA_SIDECAR_MISSING"
+
+
+def test_ambiguous_kohya_stills_hold_and_never_guess(tmp_path: Path):
+    folder = tmp_path / "pack"
+    a = _png(folder / "SF_127_release.png")
+    b = _png(folder / "other_release.png")
+    _kohya_sidecar(a, intent="RELEASE", role="release still")
+    _kohya_sidecar(b, intent="RELEASE", role="release still")
+    (folder / "metadata.json").write_text(json.dumps({"image": a.name}), encoding="utf-8")
+    called = {"n": 0}
+
+    def boom(*_a, **_k):
+        called["n"] += 1
+        raise AssertionError("must not guess among kohya stills")
+
+    result = build_release_promo_clip(folder, produce_fn=boom, skip_comfy_guard=True)
+    assert result["media_hold"] and called["n"] == 0
+    assert "AMBIGUOUS_STILL" in result["message"]
+    assert pick_source_still(folder) is None
+    report = inspect_folder(folder)
+    assert report["ready"] is False and report["reason"] == "AMBIGUOUS_STILL"
+
+
+def test_additive_clip_hold_does_not_block_still_or_invent_pack_media_hold(tmp_path: Path):
+    folder = tmp_path / "pack"
+    folder.mkdir()
+    (folder / "metadata.json").write_text(json.dumps({"abbr": "SF", "chapter": 127, "image": "SF_127_release.png"}), encoding="utf-8")
+
+    def fake_job(*_a, **_k):
+        return {"created": False, "media_hold": True, "message": "VIDEO_REQUIRED_MISSING:KOHYA_SIDECAR_MISSING"}
+
+    result = attach_release_pack_promo_clip(folder, run_job=fake_job, timeout=900)
+    assert result["media_hold"] is True
+    meta = json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
+    assert meta["promoClipHold"]["reason"].endswith("KOHYA_SIDECAR_MISSING")
+    assert "mediaHold" not in meta
+    assert "stillPostingBlocked" not in meta
+    assert meta.get("image") == "SF_127_release.png"
+
+
+def test_hung_child_is_killed_and_limiter_released(tmp_path: Path):
+    limiter = HeavyJobLimiter.instance()
+
+    def _available() -> int:
+        taken = 0
+        while limiter._sem.acquire(blocking=False):
+            taken += 1
+        for _ in range(taken):
+            limiter._sem.release()
+        return taken
+
+    before = _available()
+    hung = [sys.executable, "-c", "import time; time.sleep(999)"]
+    started = time.time()
+    with limiter:
+        result = run_release_promo_clip_job(tmp_path, timeout=2, command=hung, cwd=tmp_path)
+    elapsed = time.time() - started
+    assert elapsed < 30
+    assert result["killed"] is True
+    assert "PROMO_CLIP_TIMEOUT" in result["message"]
+    pid = result.get("pid")
+    if pid:
+        time.sleep(0.3)
+        if os.name == "nt":
+            listing = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                capture_output=True, text=True, timeout=30,
+            )
+            assert str(pid) not in (listing.stdout or "")
+        else:
+            dead = False
+            try:
+                os.kill(int(pid), 0)
+            except OSError:
+                dead = True
+            assert dead
+    after = _available()
+    assert after == before

@@ -116,6 +116,55 @@ def _cleanup_to_record(cleanup: Any) -> Optional[Dict[str, Any]]:
     }
 
 
+def structured_intent_fields_from_job_context(
+    result: Any = None,
+    *,
+    source_character_intent: Optional[str] = None,
+    source_character_id_or_na: Optional[str] = None,
+    CHARACTER_ID: Optional[str] = None,
+    character_id: Optional[str] = None,
+    asset_role: Optional[str] = None,
+    depicted_characters: Any = None,
+) -> Dict[str, Any]:
+    """Copy structured intent from the job context or result attrs. Never from a prompt.
+
+    Omitted when the caller did not supply a value. Empty strings are written as given
+    so a later clip job can fail closed on INTENT_MISSING instead of inventing a profile.
+    """
+    def _pick(*names: str, explicit: tuple[Any, ...] = ()) -> Any:
+        for val in explicit:
+            if val is not None:
+                return val
+        if result is not None:
+            for name in names:
+                if hasattr(result, name):
+                    val = getattr(result, name)
+                    if val is not None:
+                        return val
+        return None
+
+    fields: Dict[str, Any] = {}
+    intent = _pick("source_character_intent", "intent", explicit=(source_character_intent,))
+    if intent is not None:
+        fields["source_character_intent"] = intent
+    ident = _pick(
+        "source_character_id_or_na", "CHARACTER_ID", "character_id",
+        explicit=(source_character_id_or_na, CHARACTER_ID, character_id),
+    )
+    if ident is not None:
+        fields["source_character_id_or_na"] = ident
+        fields["CHARACTER_ID"] = ident
+    role = _pick("asset_role", explicit=(asset_role,))
+    if role is not None:
+        fields["asset_role"] = role
+    depicted = _pick("depicted_characters", explicit=(depicted_characters,))
+    if depicted is not None:
+        if isinstance(depicted, (str, bytes)):
+            depicted = [depicted]
+        fields["depicted_characters"] = list(depicted)
+    return fields
+
+
 def build_v2_provenance_record(
     result: Any,
     *,
@@ -126,6 +175,12 @@ def build_v2_provenance_record(
     promo_id: Optional[str] = None,
     archive_destination: Optional[str] = None,
     generated_at: Optional[str] = None,
+    source_character_intent: Optional[str] = None,
+    source_character_id_or_na: Optional[str] = None,
+    CHARACTER_ID: Optional[str] = None,
+    character_id: Optional[str] = None,
+    asset_role: Optional[str] = None,
+    depicted_characters: Any = None,
 ) -> Dict[str, Any]:
     """Project a B3 ``V2ExecutionResult`` into a versioned, normalized record.
 
@@ -199,6 +254,15 @@ def build_v2_provenance_record(
         # Raw pipeline/execution passthrough (serializable projection)
         "pipeline_provenance": prov,
     }
+    record.update(structured_intent_fields_from_job_context(
+        result,
+        source_character_intent=source_character_intent,
+        source_character_id_or_na=source_character_id_or_na,
+        CHARACTER_ID=CHARACTER_ID,
+        character_id=character_id,
+        asset_role=asset_role,
+        depicted_characters=depicted_characters,
+    ))
     return record
 
 
@@ -283,6 +347,12 @@ def persist_v2_provenance(
     promo_id: Optional[str] = None,
     archive_destination: Optional[str] = None,
     overwrite: bool = False,
+    source_character_intent: Optional[str] = None,
+    source_character_id_or_na: Optional[str] = None,
+    CHARACTER_ID: Optional[str] = None,
+    character_id: Optional[str] = None,
+    asset_role: Optional[str] = None,
+    depicted_characters: Any = None,
 ) -> Path:
     """Persist complete V2 provenance for a SUCCESSFUL execution.
 
@@ -297,6 +367,12 @@ def persist_v2_provenance(
         style=style,
         promo_id=promo_id,
         archive_destination=archive_destination,
+        source_character_intent=source_character_intent,
+        source_character_id_or_na=source_character_id_or_na,
+        CHARACTER_ID=CHARACTER_ID,
+        character_id=character_id,
+        asset_role=asset_role,
+        depicted_characters=depicted_characters,
     )
     path = v2_provenance_path(output_path)
     if not overwrite and path.exists():
