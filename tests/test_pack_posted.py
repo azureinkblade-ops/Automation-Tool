@@ -212,3 +212,66 @@ def test_stale_lock_breaks_only_when_pid_dead_or_older_than_ten_minutes(env, mon
     sample.write_text(json.dumps({"pid": 1, "when": "2026-12-08T09:00:00-07:00"}))
     parsed = pp._parse_lock(sample)
     assert parsed["pid"] == 1 and parsed["when"].startswith("2026-12-08")
+
+
+def test_break_stale_lock_does_not_delete_a_newer_holder(tmp_path):
+    lock = tmp_path / "posted.json.lock"
+    fresh = {"pid": os.getpid(), "when": pp._now().isoformat(timespec="seconds")}
+    lock.write_text(json.dumps(fresh), encoding="utf-8")
+    observed = {"pid": 999999, "when": "2000-01-01T00:00:00"}
+    assert pp._break_stale_lock(lock, observed, "STALE") is False
+    assert json.loads(lock.read_text(encoding="utf-8")) == fresh
+    assert list(tmp_path.glob("posted.json.lock.breaking-*")) == []
+
+
+def test_concurrent_record_pack_post_no_lost_updates(tmp_path):
+    """Many parallel writers; every record is kept and no lost updates."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    live = tmp_path / "daily-social" / DATE
+    live.mkdir(parents=True)
+    items = []
+    for i in range(24):
+        items.append({"id": f"item-{i}", "platform": "tiktok", "status": "ready", "media": []})
+    (live / "manifest.json").write_text(json.dumps({"status": "ready", "items": items}), encoding="utf-8")
+
+    def write_one(i: int) -> str:
+        pp.record_pack_post(
+            live, f"item-{i}", "tiktok", f"https://t.example/{i}",
+            f"2026-12-08T09:{i:02d}:00-07:00",
+        )
+        return f"item-{i}"
+
+    # Several rounds so a waiter can overlap a lock holder.
+    for _round in range(8):
+        if (live / "posted.json").exists():
+            (live / "posted.json").unlink()
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [pool.submit(write_one, i) for i in range(24)]
+            done = [f.result() for f in as_completed(futs)]
+        expected = [f"item-{i}" for i in range(24)]
+        assert sorted(done, key=lambda s: int(s.split("-")[1])) == expected
+        posts = pp.read_posted(live)["posts"]
+        got = sorted((p["item"] for p in posts), key=lambda s: int(s.split("-")[1]))
+        assert got == expected, got
+        assert len(posts) == 24
+        for p in posts:
+            i = int(p["item"].split("-")[1])
+            assert p["url"] == f"https://t.example/{i}"
+        assert not (live / "posted.json.lock").exists()
+
+    # Concurrent replacements of one key keep a history of every previous URL.
+    def rewrite(n: int) -> None:
+        pp.record_pack_post(live, "item-0", "tiktok", f"https://t.example/update-{n}", "2026-12-08T10:00:00-07:00")
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futs = [pool.submit(rewrite, n) for n in range(16)]
+        for f in as_completed(futs):
+            f.result()
+    posts = pp.read_posted(live)["posts"]
+    a = next(p for p in posts if p["item"] == "item-0")
+    # 1 current + history of the previous writes (initial plus 15 overwritten)
+    seen = {a["url"], *{h.get("url") for h in (a.get("history") or [])}}
+    assert len(seen) == 17  # original https://t.example/0 plus 16 updates
+    assert len(posts) == 24
+

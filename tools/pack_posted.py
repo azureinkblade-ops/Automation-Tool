@@ -1,7 +1,7 @@
 """Record where and when Social posted a pack item, without touching the approved manifest.
 
 ``record_pack_post(pack, item, platform, url, posted_at)`` upserts one entry in ``<pack>/posted.json`` with an atomic
-replace (tmp file + fsync + os.replace, under an O_EXCL lock file that records the PID and a timestamp). The lock is broken only if that PID is dead or the lock is older than 10 minutes, and the break is logged. It never opens ``manifest.json`` for writing, so
+replace (tmp file + fsync + os.replace, under an O_EXCL lock file that records the PID and a timestamp). The lock is broken only if that PID is dead or the lock is older than 10 minutes. A stale lock is renamed aside first and deleted only if the aside file is still that stale record, so a waiter cannot delete a newer holder's lock. The break is logged. It never opens ``manifest.json`` for writing, so
 the approval hash (``APPROVED.json`` manifestSha256, which covers manifest.json only) is unaffected. ``validate_pack``
 and ``approval_problems`` ignore ``posted.json``.
 
@@ -22,6 +22,7 @@ import datetime as dt
 import json
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,9 @@ SCHEMA = 1
 LOCK_WAIT_SECONDS = 10.0
 LOCK_STALE_SECONDS = 10 * 60  # break only when the recorded PID is dead, or the lock is older than 10 minutes
 LOCK_BREAKS: list[dict[str, Any]] = []
+# Serialize in-process waiters so they do not open the lock file for a read
+# while the holder is unlinking it (Windows cannot delete a file that is open).
+_PROCESS_LOCK = threading.Lock()
 
 
 class PostRecordError(ValueError):
@@ -154,53 +158,112 @@ def log_lock_break(path: Path, rec: dict[str, Any], reason: str) -> dict[str, An
     return entry
 
 
+
+def _stale_lock_reason(path: Path, rec: dict[str, Any]) -> str | None:
+    pid = rec.get("pid")
+    try:
+        age = _lock_age_seconds(path, rec)
+    except OSError:
+        age = 0.0
+    if pid is not None and not pid_alive(pid):
+        return "DEAD_PID"
+    if age > LOCK_STALE_SECONDS:
+        return "STALE"
+    return None
+
+
+def _same_lock_record(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    return (left.get("pid") == right.get("pid")
+            and str(left.get("when") or "") == str(right.get("when") or ""))
+
+
+def _break_stale_lock(path: Path, observed: dict[str, Any], reason: str) -> bool:
+    """Atomically rename the lock aside; delete it only if it is still the stale record.
+
+    A waiter must never unlink a newer holder's lock. If the file at the path is no
+    longer the observed stale record (or is no longer stale), restore it and retry.
+    """
+    unique = path.with_name(f"{path.name}.breaking-{os.getpid()}-{time.time_ns()}")
+    try:
+        os.rename(str(path), str(unique))
+    except OSError:
+        return False
+    rec = _parse_lock(unique)
+    still = _same_lock_record(rec, observed) and _stale_lock_reason(unique, rec) is not None
+    if still:
+        log_lock_break(path, rec, reason)
+        try:
+            unique.unlink()
+        except OSError:
+            pass
+        return True
+    try:
+        if not path.exists():
+            os.rename(str(unique), str(path))
+    except OSError:
+        pass
+    return False
+
+
 class _Lock:
     def __init__(self, path: Path) -> None:
         self.path = path
         self.fd: int | None = None
+        self._thread_locked = False
 
     def __enter__(self) -> "_Lock":
+        # Hold the process lock for the whole acquire+critical-section so sibling
+        # threads never open the lock file while this thread is creating or unlinking it.
+        _PROCESS_LOCK.acquire()
+        self._thread_locked = True
         deadline = time.monotonic() + LOCK_WAIT_SECONDS
-        while True:
-            try:
-                self.fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                payload = json.dumps({"pid": os.getpid(), "when": _now().isoformat(timespec="seconds")})
-                os.write(self.fd, payload.encode("utf-8"))
-                return self
-            except FileExistsError:
-                rec = _parse_lock(self.path)
-                reason = None
-                pid = rec.get("pid")
+        try:
+            while True:
                 try:
-                    age = _lock_age_seconds(self.path, rec)
-                except OSError:
-                    age = 0.0
-                if pid is not None and not pid_alive(pid):
-                    reason = "DEAD_PID"
-                elif age > LOCK_STALE_SECONDS:
-                    reason = "STALE"
-                if reason:
-                    log_lock_break(self.path, rec, reason)
-                    try:
-                        self.path.unlink()
+                    self.fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                    payload = json.dumps({"pid": os.getpid(), "when": _now().isoformat(timespec="seconds")})
+                    os.write(self.fd, payload.encode("utf-8"))
+                    return self
+                except FileExistsError:
+                    rec = _parse_lock(self.path)
+                    reason = _stale_lock_reason(self.path, rec)
+                    if reason and _break_stale_lock(self.path, rec, reason):
                         continue
-                    except OSError:
-                        pass
-                if time.monotonic() > deadline:
-                    raise PostRecordError("POSTED_LOCK_BUSY")
-                time.sleep(0.05)
+                    if time.monotonic() > deadline:
+                        raise PostRecordError("POSTED_LOCK_BUSY")
+                    time.sleep(0.05)
+        except Exception:
+            self._release_thread_lock()
+            raise
+
+    def _release_thread_lock(self) -> None:
+        if self._thread_locked:
+            self._thread_locked = False
+            _PROCESS_LOCK.release()
+
+    def _unlink_lock(self) -> None:
+        # Retry: another process may still have the file open for a stale-record read.
+        for _ in range(50):
+            try:
+                self.path.unlink()
+                return
+            except FileNotFoundError:
+                return
+            except OSError:
+                time.sleep(0.01)
 
     def __exit__(self, *exc: Any) -> None:
-        if self.fd is not None:
-            os.close(self.fd)
         try:
-            self.path.unlink()
-        except OSError:
-            pass
+            if self.fd is not None:
+                os.close(self.fd)
+                self.fd = None
+            self._unlink_lock()
+        finally:
+            self._release_thread_lock()
 
 
 def _atomic_write(path: Path, payload: Any) -> None:
-    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
+    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}-{time.time_ns()}")
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, indent=2, ensure_ascii=False)
         fh.flush()

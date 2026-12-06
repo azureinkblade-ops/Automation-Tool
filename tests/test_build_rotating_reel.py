@@ -21,6 +21,10 @@ REJECT_NOTE = ("IDENTITY_REVIEW_NOTE:V2:main_posts:generate_promo_image_v2:decis
                "reasons=liang:HUMAN_REVIEW_OBSERVATIONS_ABSENT")
 
 
+def sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def ffmpeg_bins():
     ff, fp = shutil.which("ffmpeg"), shutil.which("ffprobe")
     if not ff or not fp:
@@ -360,6 +364,7 @@ def test_build_short_reel_and_length_check(tmp_path):
     assert all(s["date"] == "2026-12-07" and len(s["sha256"]) == 64 and s["pack"] == str(pack) for s in sources)
     stored = json.loads((work / "reel-result.json").read_text())
     assert stored["sources"] == sources
+    assert stored["reel_sha256"] == sha(out)
     assert reel.check_reel_postable(tmp_path / "scratch")["postable"] is True
 
 

@@ -167,9 +167,32 @@ def test_check_reel_postable_rechecks_rejected_sha_and_review_state(tmp_path, mo
                 "novel": it["novel"], "clip": str(it["clip"]), "pack": str(pack)} for it in inputs["items"]]
     work = tmp_path / "scratch" / "work"
     work.mkdir(parents=True)
-    (work / "reel-result.json").write_text(json.dumps({"ok": True, "date": "2026-12-07", "pack": str(pack), "sources": sources}))
+    mp4 = tmp_path / "scratch" / "reel-2026-12-07.mp4"
+    mp4.write_bytes(b"reel-bytes")
+    reel_sha = sha(mp4)
+    (work / "reel-result.json").write_text(json.dumps({
+        "ok": True, "date": "2026-12-07", "pack": str(pack), "out": str(mp4),
+        "reel_sha256": reel_sha, "sources": sources,
+    }))
     ok = reel.check_reel_postable(tmp_path / "scratch")
     assert ok["postable"] is True and ok["reasons"] == []
+    mp4.write_bytes(b"reel-bytes-changed")
+    sha_bad = reel.check_reel_postable(tmp_path / "scratch")
+    assert sha_bad["postable"] is False
+    assert any(r.startswith(reel.REEL_SHA_MISMATCH) for r in sha_bad["reasons"])
+    mp4.write_bytes(b"reel-bytes")
+    slim = [s for s in sources if s["novel"] != "SF"]
+    (work / "reel-result.json").write_text(json.dumps({
+        "ok": True, "date": "2026-12-07", "pack": str(pack), "out": str(mp4),
+        "reel_sha256": reel_sha, "sources": slim,
+    }))
+    incomplete = reel.check_reel_postable(tmp_path / "scratch")
+    assert incomplete["postable"] is False
+    assert any(r.startswith(reel.REEL_SOURCES_INCOMPLETE) and "SF" in r for r in incomplete["reasons"])
+    (work / "reel-result.json").write_text(json.dumps({
+        "ok": True, "date": "2026-12-07", "pack": str(pack), "out": str(mp4),
+        "reel_sha256": reel_sha, "sources": sources,
+    }))
     monkeypatch.setattr(rcs, "REJECTED_CLIP_SHAS", frozenset({sources[1]["sha256"]}))
     bad = reel.check_reel_postable(tmp_path / "scratch")
     assert bad["postable"] is False

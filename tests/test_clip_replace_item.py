@@ -466,3 +466,74 @@ def test_review_record_includes_os_user_and_host_as_audit_only(env):
     assert fields["by_os_user"] == rec["by_os_user"] and fields["by_host"] == rec["by_host"]
     stored = json.loads((live / "REVIEWS.json").read_text())["items"]["a"]
     assert stored["by_authenticated"] is False and stored["by_os_user"] == rec["by_os_user"]
+
+
+def test_replace_item_clears_clip_reused_existing(env):
+    root, make, _ = env
+    b = make()
+    live = make_pack(root, b)
+    manifest = json.loads((live / "manifest.json").read_text())
+    manifest["items"][0]["clip_reused_existing"] = True
+    (live / "manifest.json").write_text(json.dumps(manifest))
+    approval = json.loads((live / "APPROVED.json").read_text())
+    approval["manifestSha256"] = sha((live / "manifest.json").read_bytes())
+    (live / "APPROVED.json").write_text(json.dumps(approval))
+    assert b.replace_item(DATE, "a", make_clip(root, "fresh.mp4"), "Research") == 0
+    assert item(live)["clip_reused_existing"] is False
+    assert item(live)["review_state"] == "NEEDS_REVIEW"
+
+
+def test_postable_items_empty_without_approval_or_when_hash_changes(env):
+    root, make, _ = env
+    b = make()
+    live = make_pack(root, b, approve=False)
+    assert dpb.postable_items(live, b.probe) == []
+    live = make_pack(root, b, approve=True)
+    listed = dpb.postable_items(live, b.probe)
+    assert listed  # approved pack still lists ready items
+    manifest = json.loads((live / "manifest.json").read_text())
+    manifest["items"][0]["caption"] = "edited after approval"
+    (live / "manifest.json").write_text(json.dumps(manifest))
+    assert dpb.postable_items(live, b.probe) == []
+
+
+def test_reviewed_without_review_record_is_not_postable(env):
+    root, make, _ = env
+    b = make()
+    live = make_pack(root, b)
+    clip = live / "media" / "EN-tiktok.mp4" if (live / "media" / "EN-tiktok.mp4").is_file() else None
+    # Item a is the first item in write_pack; give it REVIEWED without a REVIEWS.json record.
+    manifest = json.loads((live / "manifest.json").read_text())
+    media = manifest["items"][0]["media"]
+    rel = next((m for m in media if str(m).endswith(".mp4")), media[0] if media else "")
+    path = live / rel
+    digest = sha(path.read_bytes()) if path.is_file() else "ab" * 32
+    manifest["items"][0]["review_state"] = "REVIEWED"
+    manifest["items"][0]["reviewed_sha256"] = digest
+    manifest["items"][0]["reviewed_by"] = "Social"
+    (live / "manifest.json").write_text(json.dumps(manifest))
+    approval = json.loads((live / "APPROVED.json").read_text())
+    approval["manifestSha256"] = sha((live / "manifest.json").read_bytes())
+    (live / "APPROVED.json").write_text(json.dumps(approval))
+    assert "a" not in dpb.postable_items(live, b.probe)
+    recs = dpb.validate_pack(live, b.probe)
+    assert any("REVIEW_RECORD_MISSING:a" in r for r in recs["itemStatus"]["a"]["reasons"])
+
+
+def test_postable_items_excludes_posted_for_platform(env):
+    root, make, _ = env
+    b = make()
+    live = make_pack(root, b)
+    manifest = json.loads((live / "manifest.json").read_text())
+    manifest["items"][0]["platform"] = "tiktok"
+    (live / "manifest.json").write_text(json.dumps(manifest))
+    approval = json.loads((live / "APPROVED.json").read_text())
+    approval["manifestSha256"] = sha((live / "manifest.json").read_bytes())
+    (live / "APPROVED.json").write_text(json.dumps(approval))
+    from tools import pack_posted as pp
+    pp.record_pack_post(live, "a", "tiktok", "https://t.example/1", "2026-12-08T09:00:00-07:00")
+    all_ids = dpb.postable_items(live, b.probe)
+    tiktok_ids = dpb.postable_items(live, b.probe, platform="tiktok")
+    assert "a" in all_ids
+    assert "a" not in tiktok_ids
+

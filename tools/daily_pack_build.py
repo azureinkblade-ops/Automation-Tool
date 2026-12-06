@@ -439,8 +439,12 @@ def clip_needs_review(pack_dir: Path, label: str, item: Mapping[str, Any],
         sha = sha256_file(path) if path.is_file() else ""
         if state == REVIEW_STATE_REVIEWED:
             # Fail closed: an empty or missing reviewed_sha256 never counts as a review.
+            # The REVIEWED status and SHA must also match a real REVIEWS.json / APPROVED.reviews
+            # record (same item, SHA, and a reviewer).
             if not reviewed_sha or not sha or sha.lower() != reviewed_sha:
                 out.append({"id": label, "media": rel, "sha256": sha, "verdict": "NEEDS_REVIEW"})
+            elif not reviewed_item_has_matching_record(pack_dir, label, sha):
+                out.append({"id": label, "media": rel, "sha256": sha, "verdict": "REVIEW_RECORD_MISSING"})
             continue
         if sha and (pack_approval_clears_identity(approval, label, sha) or item_review_clears(Path(pack_dir), label, sha)):
             continue
@@ -487,8 +491,11 @@ def item_level_report(pack_dir: Path, items: Sequence[Any], approval: Mapping[st
                 reasons.append(f"REJECTED_CLIP_SHA:{label}:{rel}")
         for rec in clip_needs_review(pack_dir, label, item, approval):
             needs.append(rec)
-            reasons.append(f"NEEDS_REVIEW:{label}:{rec['media']}")
-        blocked_here = any(r.startswith(("REJECTED_CLIP_SHA:", "NEEDS_REVIEW:")) for r in reasons)
+            if rec.get("verdict") == "REVIEW_RECORD_MISSING":
+                reasons.append(f"REVIEW_RECORD_MISSING:{label}:{rec['media']}")
+            else:
+                reasons.append(f"NEEDS_REVIEW:{label}:{rec['media']}")
+        blocked_here = any(r.startswith(("REJECTED_CLIP_SHA:", "NEEDS_REVIEW:", "REVIEW_RECORD_MISSING:")) for r in reasons)
         postable = not reasons
         status[label] = {"ok": not reasons, "postable": postable, "reasons": reasons, "blocked": blocked_here}
     blocked = sorted({r["id"] for r in rejected} | {r["id"] for r in needs})
@@ -498,19 +505,37 @@ def item_level_report(pack_dir: Path, items: Sequence[Any], approval: Mapping[st
 
 
 def postable_items(pack_dir: str | os.PathLike[str],
-                   probe_duration: Callable[[Path], float | None] | None = None) -> list[str]:
+                   probe_duration: Callable[[Path], float | None] | None = None,
+                   *,
+                   platform: str | None = None) -> list[str]:
     """Item ids that any posting path may post, in manifest order.
 
-    This is the machine-readable hold. Call it (or read ``validate_pack(...).get("postableItems")``) instead of using pack
-    ``ok`` or ``classify_pack``. A pack can be ``ok`` / approved while some clips are not postable (rejected SHA,
-    NEEDS_REVIEW, a reviewed-SHA mismatch, a missing file). Stills in the same pack stay listed when they are ready.
+    This is the machine-readable hold. Call it instead of using pack ``ok`` or ``classify_pack``.
+    Returns an empty list when the pack or manifest is missing, when ``APPROVED.json`` is missing
+    or ``approval_problems()`` is non-empty (edited marker, manifest hash change, draft status),
+    or when a REVIEWED item has no matching review record. Stills in the same pack stay listed
+    when they are ready. Pass ``platform`` to exclude items already recorded in posted.json for
+    that platform.
 
-    Returns an empty list when the pack or manifest is missing (fail closed). Does not write anything.
+    Does not write anything.
     """
     pack_dir = Path(pack_dir)
     if not pack_dir.is_dir():
         return []
-    return list(validate_pack(pack_dir, probe_duration).get("postableItems") or [])
+    approval = read_approval(pack_dir)
+    if approval is None or approval_problems(pack_dir, approval, probe_duration):
+        return []
+    ids = list(validate_pack(pack_dir, probe_duration).get("postableItems") or [])
+    if platform:
+        from tools.pack_posted import read_posted
+        plat = str(platform).strip().lower()
+        posted = {
+            str(row.get("item"))
+            for row in (read_posted(pack_dir).get("posts") or [])
+            if isinstance(row, dict) and str(row.get("platform") or "").strip().lower() == plat
+        }
+        ids = [i for i in ids if i not in posted]
+    return ids
 
 
 def review_audit_fields(by: str) -> dict[str, Any]:
@@ -1044,6 +1069,38 @@ def item_review_clears(pack: Path, item_id: str, sha: str) -> bool:
     return bool(want) and want in shas
 
 
+def _review_record_reviewer(rec: Mapping[str, Any]) -> str:
+    return str(rec.get("by") or rec.get("reviewed_by") or rec.get("reviewer") or "").strip()
+
+
+def _review_record_shas(rec: Mapping[str, Any]) -> set[str]:
+    shas = {str(rec.get("sha256") or rec.get("imageSha256") or "").strip().lower()}
+    for entry in rec.get("files") or []:
+        if isinstance(entry, dict):
+            shas.add(str(entry.get("sha256") or entry.get("imageSha256") or "").strip().lower())
+    shas.discard("")
+    return shas
+
+
+def reviewed_item_has_matching_record(pack: Path, item_id: str, sha: str) -> bool:
+    """True when REVIEWS.json or APPROVED.reviews has a passing record for this item, SHA, and a reviewer."""
+    rec = read_item_reviews(pack).get(item_id)
+    if not isinstance(rec, dict):
+        return False
+    rec_id = str(rec.get("id") or rec.get("item") or item_id)
+    if rec_id and rec_id != item_id:
+        return False
+    verdict = str(rec.get("verdict") or "pass").strip().lower()
+    if verdict not in {"pass", "passed", "ok", "approve", "approved"}:
+        return False
+    want = str(sha or "").strip().lower()
+    if not want or want not in _review_record_shas(rec):
+        return False
+    if not _review_record_reviewer(rec):
+        return False
+    return True
+
+
 def write_item_review(pack: Path, rec: Mapping[str, Any]) -> dict[str, Any]:
     """Upsert one item review into REVIEWS.json. Also mirrors it into APPROVED.json if that marker exists."""
     pack = Path(pack)
@@ -1169,6 +1226,13 @@ def approval_problems(pack: Path, approval: Mapping[str, Any],
     expected = str(approval.get("manifestSha256") or "").lower()
     if not actual or actual.lower() != expected:
         reasons.append(f"APPROVED_MANIFEST_SHA_MISMATCH:expected={expected or 'EMPTY'}:actual={actual or 'EMPTY'}")
+    if approval.get("draft") is True or str(approval.get("status") or "").strip().lower() == "draft":
+        reasons.append("APPROVED_DRAFT")
+    manifest_data = _read_json(manifest) if manifest.is_file() else None
+    if isinstance(manifest_data, dict):
+        status = str(manifest_data.get("status") or manifest_data.get("stage") or "").strip().lower()
+        if status == "draft":
+            reasons.append("PACK_STATUS_DRAFT")
     return reasons
 
 
@@ -1761,6 +1825,7 @@ class PackBuilder:
             item["clip_replaced"] = {"previous_sha256": old_sha, "new_sha256": new_sha, "by": by, "when": when,
                                      "source": str(src), "prompt_profile": profile, "backup": str(backup)}
             item[REVIEW_STATE_KEY] = REVIEW_STATE_NEEDS_REVIEW
+            item["clip_reused_existing"] = False
             for stale in ("reviewed_by", "reviewed_at", "reviewed_sha256"):
                 item.pop(stale, None)
             _write_json(manifest_path, manifest)

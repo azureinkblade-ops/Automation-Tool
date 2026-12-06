@@ -69,6 +69,10 @@ EXIT_FAILED = 1
 EXIT_INCOMPLETE = 3
 REEL_INCOMPLETE = "REEL_INCOMPLETE"
 REEL_PROVENANCE_MISSING = "REEL_PROVENANCE_MISSING"
+REEL_SHA_MISSING = "REEL_SHA_MISSING"
+REEL_SHA_MISMATCH = "REEL_SHA_MISMATCH"
+REEL_SOURCES_INCOMPLETE = "REEL_SOURCES_INCOMPLETE"
+REQUIRED_REEL_NOVELS = ("EN", "HP", "HA", "SF")
 REEL_RESULT_NAME = "reel-result.json"
 
 
@@ -806,6 +810,7 @@ def build_reel(pack: Path, out: Path, work: Path, *,
              "novel": it.get("novel"), "clip": str(it["clip"]), "pack": str(pack)}
             for it in inputs["items"]
         ],
+        "reel_sha256": _sha256(out),
     }
     (work / REEL_RESULT_NAME).write_text(json.dumps(result, indent=2), encoding="utf-8")
     if not report["ok"]:
@@ -826,8 +831,10 @@ def check_reel_postable(reel_dir: str | Path) -> dict[str, Any]:
 
     Looks for reel-result.json in ``reel_dir`` or ``reel_dir/work``. Fails closed with
     ``REEL_PROVENANCE_MISSING`` when that file is absent, unreadable, or has no ``sources``
-    (item id, pack date, clip sha256). Each recorded source SHA is checked against
-    tools/rejected_clip_shas.py and against the live pack item's current review / postable state.
+    (item id, pack date, clip sha256). Fails if the result does not record the reel mp4
+    SHA256, if the live mp4 SHA differs, or if a source is missing for any of EN/HP/HA/SF.
+    Each recorded source SHA is checked against tools/rejected_clip_shas.py and against
+    every clip of the live pack item (rejected, unreviewed, or SHA mismatch), not only the first.
     Returns ``{"postable": bool, "reasons": [...], "sources": [...], "result": path|None}``.
     """
     reel_dir = Path(reel_dir)
@@ -845,6 +852,38 @@ def check_reel_postable(reel_dir: str | Path) -> dict[str, Any]:
     pack_default = Path(data.get("pack") or "")
     date_default = str(data.get("date") or "")
     reasons: list[str] = []
+    recorded_reel_sha = str(data.get("reel_sha256") or data.get("sha256") or "").strip().lower()
+    reel_mp4 = Path(data["out"]) if data.get("out") else None
+    if reel_mp4 is None or not Path(reel_mp4).is_file():
+        # conventional name next to the result / reel dir
+        for cand in (
+            Path(path).parent / f"reel-{date_default}.mp4",
+            Path(path).parent.parent / f"reel-{date_default}.mp4",
+            reel_dir / f"reel-{date_default}.mp4",
+        ):
+            if cand.is_file():
+                reel_mp4 = cand
+                break
+    if not recorded_reel_sha:
+        reasons.append(REEL_SHA_MISSING)
+    elif reel_mp4 is None or not Path(reel_mp4).is_file():
+        reasons.append(f"{REEL_SHA_MISMATCH}:recorded={recorded_reel_sha}:actual=MISSING")
+    else:
+        actual_reel = _sha256(Path(reel_mp4)).lower()
+        if actual_reel != recorded_reel_sha:
+            reasons.append(f"{REEL_SHA_MISMATCH}:recorded={recorded_reel_sha}:actual={actual_reel}")
+    present_novels = set()
+    for src in sources:
+        if isinstance(src, dict):
+            novel = str(src.get("novel") or "").strip().upper()
+            item_id = str(src.get("item_id") or src.get("item") or "")
+            if not novel and "-" in item_id:
+                novel = item_id.split("-", 1)[0].upper()
+            if novel:
+                present_novels.add(novel)
+    missing_novels = [n for n in REQUIRED_REEL_NOVELS if n not in present_novels]
+    if missing_novels:
+        reasons.append(f"{REEL_SOURCES_INCOMPLETE}:missing={','.join(missing_novels)}")
     checked: list[dict[str, Any]] = []
     for src in sources:
         if not isinstance(src, dict):
@@ -872,11 +911,20 @@ def check_reel_postable(reel_dir: str | Path) -> dict[str, Any]:
             manifest = _read_json(src_pack / "manifest.json") or {}
             item = next((it for it in (manifest.get("items") or []) if isinstance(it, dict) and str(it.get("id")) == item_id), None)
             live_rels = clip_rels(item) if item else []
-            live_sha = ""
-            if live_rels and (src_pack / live_rels[0]).is_file():
-                live_sha = sha256_file(src_pack / live_rels[0]).lower()
-            if not live_sha or live_sha != sha:
-                entry["reasons"].append(f"REEL_SOURCE_SHA_MISMATCH:{item_id}:recorded={sha or 'EMPTY'}:live={live_sha or 'EMPTY'}")
+            live_shas: list[str] = []
+            for rel in live_rels:
+                clip_path = src_pack / rel
+                live = sha256_file(clip_path).lower() if clip_path.is_file() else ""
+                live_shas.append(live)
+                if live and is_rejected_clip_sha(live):
+                    entry["reasons"].append(f"REJECTED_CLIP_SHA:{item_id}:{rel}:{rejected_clip_reason(live)}")
+            # Every clip of the item must be postable (not only the first / the recorded SHA).
+            if item_id not in (check.get("postableItems") or postable_items(src_pack)):
+                pass  # reasons already copied from itemStatus above
+            if not live_shas or sha not in live_shas:
+                entry["reasons"].append(
+                    f"REEL_SOURCE_SHA_MISMATCH:{item_id}:recorded={sha or 'EMPTY'}:live={','.join(live_shas) or 'EMPTY'}"
+                )
         reasons.extend(entry["reasons"])
         checked.append(entry)
     return {"postable": not reasons, "reasons": reasons, "sources": checked, "result": str(path)}
