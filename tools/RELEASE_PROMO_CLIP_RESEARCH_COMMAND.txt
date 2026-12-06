@@ -1,0 +1,23 @@
+Research only — this --run command may start ComfyUI through start_comfyui_wan.bat
+if a clip job actually runs. Do not run it from a session that must not use the GPU.
+
+The current social-posts\release-sf-127 still (SF_127_release.png) has no kohya
+v2provenance sidecar, so a first --dry-run is expected to fail closed with
+KOHYA_SIDECAR_MISSING. After a kohya-pinned still is in that folder (output_sha256
+matching the still bytes, lora_sha256 one of the two kohya pins), run the same
+folder with --run.
+
+From the Automation Tool root, using the GPU venv:
+
+  cd "C:\Users\David\Documents\Automation tool"
+  .\.venv-gpu\Scripts\python.exe -m tools.build_release_promo_clip --folder "C:\Users\David\Documents\Automation tool\social-posts\release-sf-127" --dry-run
+
+  .\.venv-gpu\Scripts\python.exe -m tools.build_release_promo_clip --folder "C:\Users\David\Documents\Automation tool\social-posts\release-sf-127" --run
+
+To use a different next-release chapter pack, change the --folder to
+social-posts\release-<abbr>-<chapter> (for example release-en-140). Optional:
+  --still "C:\path\inside\the\pack\still.png"
+
+--dry-run never starts ComfyUI. --run builds promo-video.mp4 via Wan 73f@24fps
+with the static-subject profile from structured intent, holds on INTENT_MISSING,
+and will not reuse a slideshow or banked still.
