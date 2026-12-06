@@ -15,14 +15,29 @@ $LogPath = Join-Path $LogDir "chrome_helper_launch_log.json"
 function Write-Log([hashtable]$entry) {
   New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
   $entry.at = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-  $existing = @()
+  $items = [System.Collections.Generic.List[object]]::new()
   if (Test-Path $LogPath) {
-    try { $existing = @(Get-Content -Raw $LogPath | ConvertFrom-Json) } catch { $existing = @() }
+    try {
+      $parsed = Get-Content -Raw $LogPath | ConvertFrom-Json
+      if ($null -ne $parsed) {
+        foreach ($item in @($parsed)) {
+          # Skip the wrapped Count/value objects created by earlier ConvertTo-Json array bugs.
+          $names = @()
+          if ($item -is [System.Management.Automation.PSObject]) { $names = @($item.PSObject.Properties.Name) }
+          elseif ($item -is [hashtable]) { $names = @($item.Keys) }
+          if ($names -contains "at" -or $names -contains "action") { [void]$items.Add($item) }
+        }
+      }
+    } catch { }
   }
-  $existing = @($existing) + @($entry)
-  if ($existing.Count -gt 200) { $existing = $existing[-200..-1] }
+  [void]$items.Add([pscustomobject]$entry)
+  $keep = $items
+  if ($items.Count -gt 200) { $keep = [System.Collections.Generic.List[object]]($items | Select-Object -Last 200) }
+  $arr = @($keep)
+  $json = $arr | ConvertTo-Json -Depth 6
+  if ($arr.Count -le 1 -and $json -notmatch "^\s*\[") { $json = "[" + [Environment]::NewLine + $json + [Environment]::NewLine + "]" }
   $tmp = "$LogPath.tmp"
-  ($existing | ConvertTo-Json -Depth 6) | Set-Content -Path $tmp -Encoding UTF8
+  Set-Content -Path $tmp -Value $json -Encoding UTF8
   Move-Item $tmp $LogPath -Force
 }
 

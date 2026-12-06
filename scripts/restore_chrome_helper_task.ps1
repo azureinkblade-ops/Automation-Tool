@@ -1,6 +1,6 @@
 # Restore or remove AzureInkbladeChromeHelper. If a pre-register backup XML exists, reimport it; otherwise unregister.
 param(
-  [string]$BackupDir = "C:\Users\David\Documents\Automation tool\backups\chrome-helper-task-2026-12-04"
+  [string]$BackupDir = "C:\Users\David\Documents\Automation tool\backups\chrome-helper-task-2026-12-06"
 )
 $ErrorActionPreference = "Stop"
 $TaskName = "AzureInkbladeChromeHelper"

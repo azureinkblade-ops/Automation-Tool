@@ -1,6 +1,6 @@
-# Register AzureInkbladeChromeHelper (logon + 08:05 and 14:05). Backs up any existing task first.
+# Register AzureInkbladeChromeHelper (logon + 07:40, 08:05, and 14:05). Backs up any existing task first.
 param(
-  [string]$BackupDir = "C:\Users\David\Documents\Automation tool\backups\chrome-helper-task-2026-12-04"
+  [string]$BackupDir = "C:\Users\David\Documents\Automation tool\backups\chrome-helper-task-2026-12-06"
 )
 $ErrorActionPreference = "Stop"
 $TaskName = "AzureInkbladeChromeHelper"
