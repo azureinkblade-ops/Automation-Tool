@@ -1,7 +1,7 @@
 """Record where and when Social posted a pack item, without touching the approved manifest.
 
 ``record_pack_post(pack, item, platform, url, posted_at)`` upserts one entry in ``<pack>/posted.json`` with an atomic
-replace (tmp file + fsync + os.replace, under an O_EXCL lock file that records the PID and a timestamp). The lock is broken only if that PID is dead or the lock is older than 10 minutes. A stale lock is renamed aside first and deleted only if the aside file is still that stale record, so a waiter cannot delete a newer holder's lock. The break is logged. It never opens ``manifest.json`` for writing, so
+replace (tmp file + fsync + os.replace, under an O_EXCL lock file that records the PID and a timestamp). The lock is broken only if that PID is dead or the lock is older than 10 minutes. On Windows, PermissionError from the lock create is treated as contention (same as FileExistsError) and retried; a final failure raises PostRecordError (POSTED_LOCK_BUSY or POSTED_WRITE_FAILED) and never drops a record silently. A stale lock is renamed aside first and deleted only if the aside file is still that stale record, so a waiter cannot delete a newer holder's lock. The break is logged. It never opens ``manifest.json`` for writing, so
 the approval hash (``APPROVED.json`` manifestSha256, which covers manifest.json only) is unaffected. ``validate_pack``
 and ``approval_problems`` ignore ``posted.json``.
 
@@ -224,7 +224,11 @@ class _Lock:
                     payload = json.dumps({"pid": os.getpid(), "when": _now().isoformat(timespec="seconds")})
                     os.write(self.fd, payload.encode("utf-8"))
                     return self
-                except FileExistsError:
+                except (FileExistsError, PermissionError):
+                    # Windows often raises PermissionError (ERROR_ACCESS_DENIED) instead of
+                    # FileExistsError when the lock exists or is delete-pending. Treat it as
+                    # contention, wait, and retry. A real permission problem times out as
+                    # POSTED_LOCK_BUSY rather than dropping the record.
                     rec = _parse_lock(self.path)
                     reason = _stale_lock_reason(self.path, rec)
                     if reason and _break_stale_lock(self.path, rec, reason):
@@ -309,7 +313,10 @@ def record_pack_post(pack: str | os.PathLike[str], item: str, platform: str, url
             posts = [p for p in posts if p is not previous]
         posts.append(entry)
         out = {"schema": SCHEMA, "date": pack.name, "posts": posts, "updatedAt": recorded_at}
-        _atomic_write(pack / POSTED_NAME, out)
+        try:
+            _atomic_write(pack / POSTED_NAME, out)
+        except OSError as exc:
+            raise PostRecordError(f"POSTED_WRITE_FAILED:{type(exc).__name__}") from exc
     return entry
 
 

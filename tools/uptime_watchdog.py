@@ -3,12 +3,15 @@
 Run every 10 minutes by the AzureInkbladeWatchdog scheduled task (and at logon) through
 scripts/uptime_watchdog.ps1. Quiet and idempotent:
 
-- If nothing is LISTENING on 127.0.0.1:8765, start the app through start.bat (hidden, stdin from
-  NUL so its final ``pause`` returns). A listener that is slow or busy is never restarted.
+- If nothing is LISTENING on 127.0.0.1:8765, start only the Python app via
+  ``tools.server_control.start_server`` (canonical ``.venv-gpu`` interpreter, no browser, no
+  Chrome helper). ``launch_automation_tool.ps1 -NoChromeHelper`` still opens the default
+  browser on http://127.0.0.1:8765/, and ``start.bat`` does the same, so neither is used.
+  A listener that is slow or busy is never restarted.
 - If nothing is listening on 127.0.0.1:9222 and no release worker or kick is active, run
   scripts/launch_chrome_helper.ps1 (dedicated AzureInkbladeAutomationChrome profile only).
   A worker-check error fails closed (no launch).
-- A start already in flight (a start.bat / launch_automation_tool.ps1 / launch_chrome_helper.ps1
+- A start already in flight (a launch_automation_tool.ps1 / launch_chrome_helper.ps1
   process alive, or a launch within the cooldown) is not repeated.
 - Writes grok-jobs/watchdog/status.json atomically and appends one JSON line per run to
   grok-jobs/watchdog/watchdog.log.
@@ -98,8 +101,8 @@ def decide(state: Mapping[str, Any], *, now: float, cooldown: float = LAUNCH_COO
     server_launcher_running, chrome_launcher_running (bool);
     last_server_launch_at, last_chrome_launch_at (epoch seconds or None).
 
-    Returns {"actions": [...], "notes": {...}}. start.bat also brings up 9222 when it is down,
-    so a server start in this run never adds a separate Chrome launch.
+    Returns {"actions": [...], "notes": {...}}. The server start never opens a browser or the
+    helper Chrome, so a down :9222 is started separately (when the release worker is idle).
     """
     actions: list[str] = []
     notes: dict[str, str] = {}
@@ -118,8 +121,6 @@ def decide(state: Mapping[str, Any], *, now: float, cooldown: float = LAUNCH_COO
     worker = state.get("worker_active")
     if cdp_up:
         notes["chrome"] = "up"
-    elif ACTION_START_SERVER in actions:
-        notes["chrome"] = "down_left_to_start_bat"
     elif worker is None:
         notes["chrome"] = "down_worker_check_failed_fail_closed"
     elif worker:
@@ -209,8 +210,38 @@ def _spawn_detached(args: list[str], cwd: Path) -> int:
     raise OSError("spawn failed")
 
 
+def canonical_app_python(root: Path = ROOT) -> Path:
+    """Same interpreter tools.server_control.require_canonical_python selects: .venv-gpu, never Codex."""
+    python = (Path(root) / ".venv-gpu" / "Scripts" / "python.exe").resolve()
+    if not python.is_file():
+        raise FileNotFoundError(f"canonical interpreter missing: {python}")
+    return python
+
+
+def server_launch_argv(root: Path = ROOT) -> list[str]:
+    """The argv used to start only the app. Never start.bat or a browser URL."""
+    return [str(canonical_app_python(root)), "app.py"]
+
+
 def start_server(root: Path = ROOT) -> int:
-    return _spawn_detached(["cmd.exe", "/c", str(root / "start.bat")], root)
+    """Start only app.py with the canonical .venv-gpu interpreter.
+
+    Never opens a browser and never starts the Chrome helper.
+    ``launch_automation_tool.ps1`` supports ``-NoChromeHelper``, but it still runs
+    ``Start-Process http://127.0.0.1:8765/``, and ``start.bat`` calls that launcher,
+    so neither is used here. ``tools.server_control.start_server`` is the existing
+    no-browser path.
+    """
+    from tools import server_control as sc
+
+    saved_root, saved_logs = sc.ROOT, sc.SERVER_LOG_DIR
+    try:
+        sc.ROOT = Path(root)
+        sc.SERVER_LOG_DIR = Path(root) / "server-logs"
+        result = sc.start_server(APP_PORT)
+    finally:
+        sc.ROOT, sc.SERVER_LOG_DIR = saved_root, saved_logs
+    return int(result["pid"])
 
 
 def start_chrome_helper(root: Path = ROOT) -> subprocess.CompletedProcess:

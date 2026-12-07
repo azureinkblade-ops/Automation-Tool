@@ -23,10 +23,16 @@ def test_all_up_does_nothing():
     assert d["notes"] == {"server": "up", "chrome": "up"}
 
 
-def test_app_down_starts_server_and_leaves_chrome_to_start_bat():
+def test_app_down_starts_only_the_server_when_worker_check_failed():
+    # Chrome stays fail-closed; the server start no longer opens a browser or 9222.
     d = wd.decide(_state(app_listening=False, cdp_listening=False, worker_active=None), now=NOW)
     assert d["actions"] == [wd.ACTION_START_SERVER]
-    assert d["notes"]["chrome"] == "down_left_to_start_bat"
+    assert d["notes"]["chrome"] == "down_worker_check_failed_fail_closed"
+
+
+def test_both_down_and_worker_idle_starts_server_and_chrome_helper():
+    d = wd.decide(_state(app_listening=False, cdp_listening=False, worker_active=False), now=NOW)
+    assert d["actions"] == [wd.ACTION_START_SERVER, wd.ACTION_START_CHROME]
 
 
 def test_app_down_with_launcher_in_flight_is_not_repeated():
@@ -91,7 +97,7 @@ def test_dry_run_writes_status_and_log_without_starting(tmp_path, monkeypatch):
     monkeypatch.setattr(wd, "start_server", boom)
     monkeypatch.setattr(wd, "start_chrome_helper", boom)
     status = wd.run_once(tmp_path, dry_run=True)
-    assert status["actions"] == [wd.ACTION_START_SERVER]
+    assert status["actions"] == [wd.ACTION_START_SERVER, wd.ACTION_START_CHROME]
     assert (tmp_path / "grok-jobs" / "watchdog" / "status.json").is_file()
     assert (tmp_path / "grok-jobs" / "watchdog" / "watchdog.log").read_text().count("\n") == 1
     assert status["ok"] is False
@@ -121,3 +127,16 @@ def test_main_is_quiet_when_lock_held(tmp_path):
     lock.write_text("1")
     assert wd.main(["--root", str(tmp_path), "--dry-run"]) == 0
     assert not (tmp_path / "grok-jobs" / "watchdog" / "status.json").exists()
+
+
+def test_server_launch_argv_is_canonical_python_app_only(tmp_path):
+    python = tmp_path / ".venv-gpu" / "Scripts" / "python.exe"
+    python.parent.mkdir(parents=True)
+    python.write_text("", encoding="utf-8")
+    argv = wd.server_launch_argv(tmp_path)
+    assert argv == [str(python.resolve()), "app.py"]
+    joined = " ".join(argv).lower()
+    assert "start.bat" not in joined
+    assert "launch_automation_tool" not in joined
+    assert "chrome" not in joined
+    assert "http://" not in joined

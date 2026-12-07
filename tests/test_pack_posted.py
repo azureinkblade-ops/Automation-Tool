@@ -120,7 +120,7 @@ def test_write_is_atomic_when_the_replace_fails(env, monkeypatch):
         return real(src, dst, *a, **k)
 
     monkeypatch.setattr(pp.os, "replace", failing)
-    with pytest.raises(OSError):
+    with pytest.raises(pp.PostRecordError, match="POSTED_WRITE_FAILED"):
         pp.record_pack_post(live, "b", "facebook", "https://f.example/1", "2026-12-08T09:05:00-07:00")
     monkeypatch.undo()
     assert (live / "posted.json").read_bytes() == before  # the old file is intact
