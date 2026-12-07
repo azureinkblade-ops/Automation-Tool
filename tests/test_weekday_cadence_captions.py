@@ -231,10 +231,12 @@ def test_bank_depiction_markers_are_per_item_not_per_novel():
         en128 = next(row for row in real if row.novel == "EN" and row.chapter == 128 and row.kind == "FB/IG post")
         assert en128.depiction == "governed"
         sf126 = next(row for row in real if row.novel == "SF" and row.chapter == 126 and row.kind == "FB/IG post")
-        assert sf126.depiction == "not_governed"
+        # Writer's live bank may add [scenery only] next to [no governed characters] (2026-12-06);
+        # dd7309b parses that as scenery_only, a stricter not-governed depiction. Both are not governed.
+        assert sf126.depiction in {"not_governed", "scenery_only"}
         # Day 1 EN-127 is now explicitly tagged not_governed in Writer's bank.
         en127 = next(row for row in real if row.novel == "EN" and row.chapter == 127 and row.kind == "FB/IG post")
-        assert en127.depiction == "not_governed"
+        assert en127.depiction in {"not_governed", "scenery_only"}
         # X posts stay untagged (text-only, no media). They must not inherit a later reel APPROVAL tag,
         # and must not be treated as not_governed just because the bank has a tagging convention.
         sf117_x = next(row for row in real if row.novel == "SF" and row.chapter == 117 and row.kind == "X post")
