@@ -75,6 +75,47 @@ def build_still_prompt(
     return " ".join(parts).strip()
 
 
+def scenery_only_image_intent() -> Any:
+    """Environment-only still intent that keeps the explicit scenery_only depiction.
+
+    Field-for-field the same still request as the not_governed ENVIRONMENT_ONLY
+    intent (so the Main Posts canon gate and identity review behave exactly as
+    before), plus source_character_intent="scenery_only" so the V2 provenance
+    writer (structured_intent_fields_from_image_intent, called from
+    app.generate_promo_image_v2) records scenery_only instead of collapsing
+    background_only to not_governed. It is an ImageIntentRequest subclass because
+    app._v2_identity_intent coerces the explicit intent and only accepts an
+    ImageIntentRequest or a Mapping.
+    """
+    from dataclasses import make_dataclass
+
+    from tools.identity_preservation import ImageIntentRequest
+
+    cls = globals().get("_SCENERY_ONLY_INTENT_CLS")
+    if cls is None:
+        def to_dict(self) -> dict[str, Any]:
+            from dataclasses import asdict
+
+            d = asdict(self)
+            d["depicted_characters"] = list(self.depicted_characters)
+            return d
+
+        cls = make_dataclass(
+            "SceneryOnlyImageIntent",
+            [("source_character_intent", str, "scenery_only")],
+            bases=(ImageIntentRequest,),
+            frozen=True,
+            namespace={"to_dict": to_dict},
+        )
+        globals()["_SCENERY_ONLY_INTENT_CLS"] = cls
+    return cls(
+        depicted_characters=(),
+        background_only=True,
+        requested_asset_type="ENVIRONMENT_ONLY",
+        origin="weekday_cadence_bank",
+    )
+
+
 def structured_image_intent(
     *,
     depiction: str,
@@ -98,9 +139,16 @@ def structured_image_intent(
                 "depicted_characters": [],
                 "origin": "weekday_cadence_bank",
             }
-        if evidence == DEPICTION_SCENERY_ONLY or evidence == DEPICTION_NOT_GOVERNED:
-            # scenery_only is the explicit environment-only path. not_governed
-            # currently uses the same still mapping: dropping ENVIRONMENT_ONLY
+        if evidence == DEPICTION_SCENERY_ONLY:
+            return {
+                "depicted_characters": [],
+                "background_only": True,
+                "requested_asset_type": "ENVIRONMENT_ONLY",
+                "origin": "weekday_cadence_bank",
+                "source_character_intent": "scenery_only",
+            }
+        if evidence == DEPICTION_NOT_GOVERNED:
+            # not_governed still mapping: dropping ENVIRONMENT_ONLY
             # would let the Main Posts canon gate bind the novel lead into the
             # still, and cadence_identity_acceptance_scope would still skip
             # identity review for not_governed — a governed character could be
@@ -126,7 +174,12 @@ def structured_image_intent(
             depicted_characters=keys,
             origin="weekday_cadence_bank",
         )
-    if evidence == DEPICTION_SCENERY_ONLY or evidence == DEPICTION_NOT_GOVERNED:
+    if evidence == DEPICTION_SCENERY_ONLY:
+        # Same ENVIRONMENT_ONLY still request as not_governed, but carries the
+        # explicit scenery_only depiction into .v2provenance.json so the Wan clip
+        # routes to static_scene instead of preserve_frame.
+        return scenery_only_image_intent()
+    if evidence == DEPICTION_NOT_GOVERNED:
         # Keep not_governed on ENVIRONMENT_ONLY for still generation only.
         # Changing it would weaken the identity gate (lead bound + acceptance skipped).
         # Wan clips classify not_governed as preserve_frame independently.
@@ -406,6 +459,71 @@ def _comfy_unreachable(reason: Any) -> bool:
     return any(marker in text for marker in _COMFY_DOWN_MARKERS)
 
 
+_MANIFEST_SCENERY_SIDECAR_INTENTS = frozenset({
+    "not_governed", "not_governed_depiction", "depiction_not_governed",
+    "intent_ungoverned_present_or_scene",
+})
+_BLANK_CHARACTER_IDS = frozenset({"", "n/a", "na", "none", "unknown", "null"})
+
+
+def _tiktok_still_name_matches(still_name: str, item: Mapping[str, Any]) -> bool:
+    novel = str(item.get("novel") or "").strip()
+    chapter = item.get("source_chapter")
+    if not novel:
+        return False
+    if still_name == f"{novel}-tiktok.png":
+        return True
+    return chapter is not None and still_name == f"{novel}-{chapter}-tiktok.png"
+
+
+def scenery_declared_by_manifest(
+    still: Path,
+    *,
+    sidecar_intent: Any,
+    character_id: Any = "",
+    depicted_characters: Any = (),
+) -> bool:
+    """True only for the narrow legacy case: sidecar intent is not_governed, no
+    character id / depicted character, and the pack manifest's structured
+    depiction for this exact TikTok still is scenery_only.
+
+    Looks for manifest.json in the still's pack folder (<pack>/media/<still>)
+    or, for a pack being built in staging, the sibling <day>.staging-* folders.
+    Every manifest found that names this still must say scenery_only.
+    Structured fields only; never prompt text.
+    """
+    token = str(sidecar_intent or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if token not in _MANIFEST_SCENERY_SIDECAR_INTENTS:
+        return False
+    ids = [str(character_id or "").strip(), *(str(c or "").strip() for c in (depicted_characters or ()))]
+    if any(i.lower() not in _BLANK_CHARACTER_IDS for i in ids):
+        return False
+    image = Path(still)
+    pack_dir = image.parent.parent
+    candidates = [pack_dir / "manifest.json"]
+    try:
+        candidates += sorted(pack_dir.parent.glob(f"{pack_dir.name}.staging-*/daily-social/{pack_dir.name}/manifest.json"))
+        candidates += sorted(pack_dir.parent.glob(f"{pack_dir.name}.staging-*/manifest.json"))
+    except OSError:
+        pass
+    verdicts: list[bool] = []
+    for man in candidates:
+        if not man.is_file():
+            continue
+        try:
+            data = json.loads(man.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        if not isinstance(data, dict):
+            return False
+        for item in data.get("items") or ():
+            if not isinstance(item, dict) or str(item.get("platform") or "") != "tiktok":
+                continue
+            if _tiktok_still_name_matches(image.name, item):
+                verdicts.append(str(item.get("depiction") or "").strip().lower() == DEPICTION_SCENERY_ONLY)
+    return bool(verdicts) and all(verdicts)
+
+
 def cadence_clip_structured_intent(still: Path) -> tuple[str, str, str]:
     """(intent, character_id, asset_role) from the still sidecar. Never from prompt text.
 
@@ -414,6 +532,7 @@ def cadence_clip_structured_intent(still: Path) -> tuple[str, str, str]:
     from tools.wan_clip_profile import (
         HOLD_INTENT_MISSING,
         PROFILE_INTENT_MISSING,
+        PROFILE_STATIC_SCENE,
         canonical_clip_intent,
         classify_wan_profile,
         structured_fields_from_mapping,
@@ -455,12 +574,44 @@ def cadence_clip_structured_intent(still: Path) -> tuple[str, str, str]:
     )
     if profile == PROFILE_INTENT_MISSING:
         return HOLD_INTENT_MISSING, character_id, asset_role
+    if profile != PROFILE_STATIC_SCENE and scenery_declared_by_manifest(
+        image,
+        sidecar_intent=structured_intent,
+        character_id=character_id,
+        depicted_characters=fields["depicted_characters"],
+    ):
+        # Legacy still (written before scenery_only was persisted): the sidecar says
+        # not_governed only because scenery_only and not_governed shared the
+        # ENVIRONMENT_ONLY still request. The structured manifest depiction for this
+        # exact still says scenery_only. Never applied to governed / missing intent.
+        structured_intent = "scenery_only"
+        profile = classify_wan_profile(
+            intent=structured_intent,
+            character_id=character_id,
+            asset_role=asset_role,
+            depicted_characters=fields["depicted_characters"],
+        )
     intent = canonical_clip_intent(
         intent=structured_intent,
         character_id=character_id,
         asset_role=asset_role,
         depicted_characters=fields["depicted_characters"],
     )
+    if (
+        profile == PROFILE_STATIC_SCENE
+        and intent == "INTENT_NO"
+        and classify_wan_profile(
+            intent="INTENT_NO",
+            character_id=character_id,
+            asset_role=asset_role,
+            depicted_characters=fields["depicted_characters"],
+        ) != PROFILE_STATIC_SCENE
+    ):
+        # INTENT_NO is also the historical canonical for not_governed, and the Wan
+        # adapter re-classifies it as preserve_frame unless the role is a scenery
+        # role (cadence stills carry asset_role ENVIRONMENT_ONLY). Hand the adapter
+        # the explicit scenery token so a static_scene decision survives.
+        intent = "scenery_only"
     return intent, character_id, asset_role
 
 
