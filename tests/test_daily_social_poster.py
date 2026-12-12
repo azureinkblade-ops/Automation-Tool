@@ -124,6 +124,10 @@ def test_notifier_dedup(tmp_path):
     r3 = lan.check(tmp_path, now=1000 + 13 * 3600, send=lambda t, b: sent.append(b))
     assert r1["sent"] and not r2["sent"] and r2["reason"] == "DUPLICATE" and r3["sent"]
     assert len(sent) == 2 and "checked" not in sent[0]
+
+
+def test_notifier_keeps_item_lines_mentioning_checked():
+    assert lan.alert_body("Automation Tool alert, checked 08:00\n1. Session not checked while a release runs\n") == "1. Session not checked while a release runs"
     (w / "ALERT.txt").write_text("")
     assert lan.check(tmp_path, now=5, send=lambda t, b: sent.append(b))["reason"] == "NO_ALERT"
     assert json.loads((w / "notifier_state.json").read_text()) == {}

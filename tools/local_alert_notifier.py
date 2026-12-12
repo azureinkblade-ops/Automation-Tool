@@ -24,7 +24,7 @@ APP_ID = "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\power
 
 def alert_body(text: str) -> str:
     keep = [ln.rstrip() for ln in text.splitlines()
-            if ln.strip() and not ln.startswith("#") and "checked " not in ln]
+            if ln.strip() and not ln.startswith("#") and not ln.startswith("Automation Tool alert, checked")]
     return "\n".join(keep).strip()
 
 
