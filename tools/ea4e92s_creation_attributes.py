@@ -30,6 +30,11 @@ class PreparedAttributes:
     def close(self):
         if self.state == "closed":
             return
+        owner = self.buildx_creation_owner
+        if owner is not None and (getattr(owner, "state", None) != "unknown"
+                                  or (getattr(owner, "process", None) is not None
+                                      and getattr(owner.process, "state", None) != "closed")):
+            raise ValueError("Buildx creation-owner cleanup order required")
         if self.state != "owned":
             raise UnknownAttributeCleanup("attribute cleanup requires reconciliation", self)
         self.state = "unknown"

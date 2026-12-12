@@ -109,6 +109,9 @@ def process(owner, events, *, terminate=True, result=None):
 
 def test_unlaunched_owner_closes_attributes_before_job():
     owned, events = owner()
+    with pytest.raises(ValueError, match="cleanup order"):
+        owned.attributes.close()
+    assert events == []
     owned.close()
     owned.close()
     assert owned.state == "closed"
@@ -144,6 +147,9 @@ def test_attached_process_closes_before_attributes_and_job():
     owned, events = owner()
     child = process(owned, events)
     owned.attach(child)
+    with pytest.raises(ValueError, match="cleanup order"):
+        owned.attributes.close()
+    assert events == []
     owned.close()
     assert child.state == owned.state == "closed"
     assert events == ["terminate", "thread", "process", "attributes", ("job", 71)]
