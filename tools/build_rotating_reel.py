@@ -49,6 +49,8 @@ DEFAULT_END_CARD = 4.0
 CRF = 20
 AUDIO_RATE = 48000
 AUDIO_BITRATE = "128k"
+VO_AUDIO_BITRATE = "192k"
+VO_AUDIO_FILTER = "loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000,aformat=channel_layouts=stereo"
 FREEZE_NOISE = 0.001
 FREEZE_DURATION = 1.0
 FRAME_SLOP = 2
@@ -605,7 +607,11 @@ def wan_shot(ffmpeg: str, src: Path, out: Path, overlay: Path | None, *, boomera
         fc += ";[c]format=yuv420p[v]"
     _run(cmd + ["-filter_complex", fc, "-map", "[v]"] + SHOT_ENC + [str(out)])
     return out
-def stitch_shots(ffmpeg: str, ffprobe: str, shots: Sequence[Path], out: Path, *, xfade: float) -> tuple[Path, float, float]:
+def stitch_shots(ffmpeg: str, ffprobe: str, shots: Sequence[Path], out: Path, *, xfade: float,
+                 audio_wav: Path | None = None) -> tuple[Path, float, float]:
+    """Stitch shots with silent ``anullsrc`` audio (default). With ``audio_wav`` (opt-in --vo-kokoro) the
+    narration WAV replaces the silence and is loudness-normalised to 48 kHz stereo.
+    """
     if len(shots) < 2:
         raise ReelError("NEED_AT_LEAST_TWO_SHOTS")
     durs = [probe_duration(ffprobe, shot) for shot in shots]
@@ -627,16 +633,34 @@ def stitch_shots(ffmpeg: str, ffprobe: str, shots: Sequence[Path], out: Path, *,
         filters.append(f"[{prev}][{index}:v]xfade=transition=fade:duration={xfade}:offset={offset:.3f}[{label}]")
         prev = label
     filters.append(f"[{prev}]format=yuv420p[v]")
-    silence = ["-f", "lavfi", "-t", f"{planned:.3f}", "-i", f"anullsrc=r={AUDIO_RATE}:cl=stereo"]
-    cmd = [ffmpeg, "-y"] + inputs + silence + [
-        "-filter_complex", ";".join(filters),
-        "-map", "[v]", "-map", f"{len(shots)}:a",
-        "-c:v", "libx264", "-preset", "medium", "-crf", str(CRF),
-        "-pix_fmt", "yuv420p", "-r", str(FPS),
-        "-profile:v", "high", "-level", "4.1", "-movflags", "+faststart",
-        "-c:a", "aac", "-b:a", AUDIO_BITRATE, "-shortest",
-        str(out),
-    ]
+    if audio_wav is None:
+        silence = ["-f", "lavfi", "-t", f"{planned:.3f}", "-i", f"anullsrc=r={AUDIO_RATE}:cl=stereo"]
+        cmd = [ffmpeg, "-y"] + inputs + silence + [
+            "-filter_complex", ";".join(filters),
+            "-map", "[v]", "-map", f"{len(shots)}:a",
+            "-c:v", "libx264", "-preset", "medium", "-crf", str(CRF),
+            "-pix_fmt", "yuv420p", "-r", str(FPS),
+            "-profile:v", "high", "-level", "4.1", "-movflags", "+faststart",
+            "-c:a", "aac", "-b:a", AUDIO_BITRATE, "-shortest",
+            str(out),
+        ]
+    else:
+        # Opt-in voiceover. Future music bed: duck it under [vo] with sidechaincompress (-14 dB)
+        # and mix before the same loudnorm chain; the VO contract itself does not change.
+        audio_wav = Path(audio_wav)
+        if not audio_wav.is_file():
+            raise ReelError(f"VO_WAV_MISSING:{audio_wav}")
+        idx = len(shots)
+        vo_filters = filters + [f"[{idx}:a]{VO_AUDIO_FILTER}[a]"]
+        cmd = [ffmpeg, "-y"] + inputs + ["-i", str(audio_wav)] + [
+            "-filter_complex", ";".join(vo_filters),
+            "-map", "[v]", "-map", "[a]",
+            "-c:v", "libx264", "-preset", "medium", "-crf", str(CRF),
+            "-pix_fmt", "yuv420p", "-r", str(FPS),
+            "-profile:v", "high", "-level", "4.1", "-movflags", "+faststart",
+            "-c:a", "aac", "-b:a", VO_AUDIO_BITRATE, "-ar", str(AUDIO_RATE), "-shortest",
+            str(out),
+        ]
     _run(cmd)
     return out, planned, probe_duration(ffprobe, out)
 
@@ -778,7 +802,14 @@ def build_reel(pack: Path, out: Path, work: Path, *,
                ffmpeg: str | None = None,
                ffprobe: str | None = None,
                probe: Callable[[Path], float | None] | None = None,
-               check_freeze: bool = True) -> dict[str, Any]:
+               check_freeze: bool = True,
+               vo_kokoro: bool = False,
+               vo_voice: str = "am_michael",
+               vo_speed: float = 1.02,
+               vo_model_dir: Path | str | None = None,
+               vo_script: Path | str | None = None,
+               vo_strict: bool = True,
+               vo_synth: Callable[[str, float], Any] | None = None) -> dict[str, Any]:
     pack, out, work = Path(pack), Path(out), Path(work)
     refuse_write_inside_pack(pack, out, work)
     ff, fp = resolve_bins(ffmpeg, ffprobe)
@@ -789,7 +820,33 @@ def build_reel(pack: Path, out: Path, work: Path, *,
     work.mkdir(parents=True, exist_ok=True)
     out.parent.mkdir(parents=True, exist_ok=True)
     shots = render_shots(ff, work, inputs, brand=brand, card=card, kb=kb, end_card=end_card, boomerang=boomerang)
-    _, planned, _duration = stitch_shots(ff, fp, shots, out, xfade=xfade)
+    audio_wav: Path | None = None
+    vo_meta: dict[str, Any] | None = None
+    if vo_kokoro:
+        # Opt-in only. A strict VO failure raises before stitching, so no reel is written.
+        from tools import reel_kokoro_vo as vo
+        try:
+            durs = [probe_duration(fp, shot) for shot in shots]
+            audio_wav = work / "vo_kokoro.wav"
+            vo_meta = vo.render_voiceover(
+                audio_wav, durs=durs, xfade=xfade,
+                order=[it["novel"] for it in inputs["items"]],
+                chapters={it["novel"]: it["chapter"] for it in inputs["items"]},
+                titles=NOVEL_NAMES, brand=brand, voice=vo_voice, speed=vo_speed,
+                model_dir=vo_model_dir, script=Path(vo_script) if vo_script else None,
+                strict=vo_strict, synth=vo_synth,
+            )
+        except vo.VoError as exc:
+            if vo_strict or not str(exc).startswith("VO_UNAVAILABLE"):
+                raise ReelError(str(exc)) from exc
+            # Non-strict availability failure only: fall back to the silent default and record why.
+            audio_wav = None
+            vo_meta = {"vo_mode": "silent", "vo_enabled": False, "vo_strict": False,
+                       "vo_fallback_reason": str(exc)}
+    if audio_wav is None:
+        _, planned, _duration = stitch_shots(ff, fp, shots, out, xfade=xfade)
+    else:
+        _, planned, _duration = stitch_shots(ff, fp, shots, out, xfade=xfade, audio_wav=audio_wav)
     report = check_reel(out, ffmpeg=ff, ffprobe=fp, min_seconds=min_seconds,
                         max_seconds=max_seconds, check_freeze=check_freeze)
     result = {
@@ -812,6 +869,8 @@ def build_reel(pack: Path, out: Path, work: Path, *,
         ],
         "reel_sha256": _sha256(out),
     }
+    if vo_meta is not None:
+        result.update(vo_meta)
     (work / REEL_RESULT_NAME).write_text(json.dumps(result, indent=2), encoding="utf-8")
     if not report["ok"]:
         raise ReelError("REEL_INVALID:" + ",".join(report["reasons"]))
@@ -958,6 +1017,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="re-check a built reel's recorded source SHAs (reel-result.json); fail closed if sources are missing")
     parser.add_argument("--ffmpeg", default=None)
     parser.add_argument("--ffprobe", default=None)
+    vo = parser.add_argument_group("opt-in Kokoro-82M CPU voiceover (default: silent anullsrc)")
+    vo.add_argument("--vo-kokoro", action="store_true", help="synthesize narration with Kokoro-82M on CPU and mux it")
+    vo.add_argument("--vo-voice", default="am_michael", help="Kokoro preset voice id (default am_michael)")
+    vo.add_argument("--vo-speed", type=float, default=1.02, help="speech speed multiplier (default 1.02)")
+    vo.add_argument("--vo-model-dir", default=None,
+                    help="folder with kokoro-v1.0.onnx and voices-v1.0.bin (default: KOKORO_MODEL_DIR env, then local defaults)")
+    vo.add_argument("--vo-script", default=None,
+                    help="optional JSON override with intro, EN, HP, HA, SF, outro text")
+    vo.add_argument("--vo-strict", dest="vo_strict", action="store_true", default=True,
+                    help="fail closed with VO_UNAVAILABLE when VO cannot be built (default when --vo-kokoro is set)")
+    vo.add_argument("--no-vo-strict", dest="vo_strict", action="store_false",
+                    help="on a VO availability failure, fall back to the silent track and record vo_fallback_reason")
     args = parser.parse_args(argv)
     try:
         if args.check_postable:
@@ -973,6 +1044,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return EXIT_OK if report["ok"] else EXIT_FAILED
         if not (args.pack and args.out and args.work):
             parser.error("give --pack, --out and --work (or --check / --check-postable)")
+        vo_opts = (args.vo_voice != "am_michael" or args.vo_speed != 1.02 or args.vo_model_dir
+                   or args.vo_script or not args.vo_strict)
+        if vo_opts and not args.vo_kokoro:
+            parser.error("--vo-voice/--vo-speed/--vo-model-dir/--vo-script/--no-vo-strict require --vo-kokoro")
         novels = [p.strip() for p in args.novels.split(",") if p.strip()] if args.novels else None
         result = build_reel(
             Path(args.pack), Path(args.out), Path(args.work),
@@ -980,6 +1055,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             end_card=args.end_card, boomerang=not args.no_boomerang,
             min_seconds=args.min_seconds, max_seconds=args.max_seconds,
             ffmpeg=args.ffmpeg, ffprobe=args.ffprobe,
+            vo_kokoro=args.vo_kokoro, vo_voice=args.vo_voice, vo_speed=args.vo_speed,
+            vo_model_dir=args.vo_model_dir, vo_script=args.vo_script, vo_strict=args.vo_strict,
         )
         print(json.dumps({k: result[k] for k in result if k != "check"} | {"check": result["check"]}, indent=2))
         return EXIT_OK
