@@ -63,3 +63,59 @@ def test_release_status_uses_slim_and_stays_small(tmp_path, monkeypatch):
     assert '"completion"' not in blob and "x" * 1000 not in blob
     last = next(s for s in status["stageProgress"] if s["stage"] == "inner_disciple")["lastVerified"]
     assert last["jobId"] == jid and last["abbr"] == "EN" and last["chapter"] == 1 and last["scheduledFor"]
+
+
+def _traced(tmp_path, monkeypatch, **kwargs):
+    """Run list_release_jobs and return (result, SQL statements that read release_automation_jobs rows)."""
+    seen = []
+    real_connect = automation_db.connect
+
+    def connect(root):
+        conn = real_connect(root)
+        conn.set_trace_callback(lambda sql: seen.append(sql))
+        return conn
+
+    monkeypatch.setattr(automation_db, "connect", connect)
+    result = automation_db.list_release_jobs(tmp_path, **kwargs)
+    monkeypatch.setattr(automation_db, "connect", real_connect)
+    selects = [" ".join(s.split()) for s in seen if "FROM release_automation_jobs" in s and s.lstrip().upper().startswith("SELECT")]
+    return result, selects
+
+
+def test_slim_matches_full_keys_values_and_types(tmp_path):
+    _seed(tmp_path)
+    full = automation_db.list_release_jobs(tmp_path, limit=5000)
+    slim = automation_db.list_release_jobs(tmp_path, limit=5000, slim=True)
+    assert [j["jobId"] for j in slim] == [j["jobId"] for j in full] and len(full) == 3
+    for f, s in zip(full, slim):
+        expected = {k: v for k, v in f.items() if k != "completion"}
+        assert list(s.keys()) == list(expected.keys())
+        assert s == expected
+        assert {k: type(v) for k, v in s.items()} == {k: type(v) for k, v in expected.items()}
+
+
+def test_slim_sql_never_selects_raw_payload_json(tmp_path, monkeypatch):
+    _seed(tmp_path)
+    _, slim_sql = _traced(tmp_path, monkeypatch, slim=True)
+    assert len(slim_sql) == 1
+    sql = slim_sql[0]
+    select_list = sql.split(" FROM ", 1)[0]
+    assert "SELECT *" not in select_list and ", *" not in select_list
+    assert "json_remove(payload_json" in select_list
+    # payload_json only appears inside the json_valid/json_remove expressions, never as a bare selected column.
+    # The json_valid-guarded ELSE payload_json only applies to malformed rows (kept so they fail exactly as before).
+    bare = (select_list.replace("json_valid(payload_json)", "").replace("json_remove(payload_json, '$.completion')", "")
+            .replace("ELSE payload_json END AS payload_slim", ""))
+    assert "payload_json" not in bare, select_list
+    _, full_sql = _traced(tmp_path, monkeypatch)
+    assert len(full_sql) == 1 and full_sql[0].startswith("SELECT *, payload_json AS payload_slim")
+
+
+def test_slim_column_list_covers_schema_except_payload(tmp_path):
+    automation_db.init_db(tmp_path)
+    c = sqlite3.connect(str(tmp_path / "automation_state.db"))
+    cols = [r[1] for r in c.execute("PRAGMA table_info(release_automation_jobs)")]
+    c.close()
+    listed = [x.strip() for x in automation_db.RELEASE_JOB_NON_PAYLOAD_COLUMNS.split(",")]
+    assert "payload_json" in cols and "payload_json" not in listed
+    assert listed == [x for x in cols if x != "payload_json"]

@@ -2744,6 +2744,8 @@ def live_release_job_dates(root: Path) -> dict[tuple[str, int, str], str]:
 # Heavy payload keys that status/summary readers never use. "completion" is written once when a job is
 # verified (the full release-ledger completion record, ~275 KB per row) and is only ever read back directly.
 SLIM_RELEASE_PAYLOAD_DROP_KEY = "$.completion"
+# Every release_automation_jobs column except payload_json (see CREATE TABLE in init_db).
+RELEASE_JOB_NON_PAYLOAD_COLUMNS = "job_id, job_key, release_plan_id, novel_abbr, chapter_number, stage, scheduled_for, status, attempt_count, max_attempts, worker_id, next_attempt_at, started_at, completed_at, verified_at, remote_url, last_error, screenshot_path, created_at, updated_at"
 
 
 def list_release_jobs(root: Path, statuses: list[str] | None = None, limit: int = 500, *,
@@ -2763,10 +2765,13 @@ def list_release_jobs(root: Path, statuses: list[str] | None = None, limit: int 
             "CASE WHEN json_valid(payload_json) THEN json_remove(payload_json, ?) ELSE payload_json END AS payload_slim"
             if use_slim else "payload_json AS payload_slim"
         )
+        # slim: never select the raw payload_json column (the ~275 KB/row "completion" records), so SQLite does not
+        # copy it into each sqlite3.Row. Every other release_automation_jobs column is listed explicitly.
+        select_cols = f"{RELEASE_JOB_NON_PAYLOAD_COLUMNS}, {payload_col}" if use_slim else f"*, {payload_col}"
         args = ([SLIM_RELEASE_PAYLOAD_DROP_KEY] if use_slim else []) + params
         return conn.execute(
             f"""
-            SELECT *, {payload_col} FROM release_automation_jobs
+            SELECT {select_cols} FROM release_automation_jobs
             {where}
             ORDER BY CASE stage WHEN 'inner_disciple' THEN 0 WHEN 'path_initiate' THEN 1 ELSE 2 END,
                 scheduled_for, novel_abbr, chapter_number
