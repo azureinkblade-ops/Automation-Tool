@@ -5,8 +5,10 @@ Selectors were read-only verified on 2026-12-13 (composer pages signed in, no cl
   TikTok Studio  /tiktokstudio/upload : input[type=file][accept*=".mp4"]; caption editor and
                                         Post button render only after a file is attached.
   Meta Business Suite /latest/composer: caption div[role=combobox][aria-label^="Write into the
-                                        dialogue box"]; Publish is div[role=button] "Publish"; the
-                                        media file input appears only after "Add photo/video".
+                                        dialogue box"]; Publish is div[role=button] "Publish"; there is
+                                        NO file input: "Add photo/video" opens the native file chooser
+                                        (page.expect_file_chooser) and a one-time "Include more media"
+                                        dialog.
                                         "Post to" is div[role=combobox][aria-haspopup=listbox]; its
                                         multi-select listbox holds role=option rows (aria-selected)
                                         badged with img[alt="Facebook"] / img[alt="Instagram"]
@@ -27,7 +29,7 @@ clicks Publish. The adapter only ever closes the tab it opened. Nothing here rea
 
 Facebook feed posts do not also share to the Facebook Story by default (share_to_facebook_story:
 false, overridable per call or in config). For facebook the "Share to Facebook Story" switch is
-turned off and verified off during staging (after destination selection) and again right before
+turned off (confirming the "Stop sharing to Facebook Story" dialog for this post only) and verified off during staging (after destination selection) and again right before
 Publish on live runs; if it is missing, ambiguous, unreadable or stays on, the adapter fails closed
 (STORY_TOGGLE_FAILED:...) and never clicks Publish.
 """
@@ -60,7 +62,9 @@ SELECTORS: dict[str, Selectors] = {
     "tiktok": Selectors(
         file_input='input[type="file"][accept*=".mp4"]',
         caption='div[contenteditable="true"]',
-        publish='button[data-e2e="post_video_button"], button:has-text("Post")',
+        # Live DOM 2026-12-13: `button:has-text("Post")` also matches the "Posts" nav button, which comes first in
+        # document order, so only the data-e2e button is safe to click.
+        publish='button[data-e2e="post_video_button"]',
     ),
     "facebook": Selectors(
         add_media='div[role="button"]:has-text("Add photo/video")',
@@ -83,6 +87,17 @@ META_PLATFORM_BADGE = {"facebook": 'img[alt="Facebook"]', "instagram": 'img[alt=
 
 # Meta Business Suite "Share to Facebook Story" switch (read-only verified 2026-12-13, ON by default).
 META_FACEBOOK_STORY_TOGGLE = 'input[type="checkbox"][role="switch"][aria-label="Share to Facebook Story"]'
+
+# Turning that switch OFF opens a confirm dialog (verified live 2026-12-13) and the switch stays on until it is
+# confirmed: heading "Stop sharing to Facebook Story", a radiogroup with value="Once" ("Don't share this post",
+# the default) and value="Always" ("Stop sharing all posts": a persistent account setting, never chosen here), and
+# Cancel / Confirm buttons.
+META_STORY_CONFIRM_HEADING = 'div[role="heading"]:has-text("Stop sharing to Facebook Story")'
+META_STORY_CONFIRM_DIALOG = 'div[aria-labelledby]:has(div[role="heading"]:has-text("Stop sharing to Facebook Story"))'
+META_STORY_CONFIRM_ONCE = 'input[type="radio"][value="Once"]'
+META_STORY_CONFIRM_ALWAYS = 'input[type="radio"][value="Always"]'
+META_STORY_CONFIRM_BUTTON = 'div[role="button"]:has-text("Confirm")'
+STORY_CONFIRM_WAIT_MS = 3000  # how long to wait for that dialog to open / close (it opens in ~1s live)
 
 
 # Genuine post-publish URL markers only. Never include a bare site root such as "facebook.com/":
@@ -180,6 +195,27 @@ def _fill_caption(page: Any, box: Any, caption: str, timeout_ms: int) -> str:
         return "insert_text"
 
 
+def _caption_readback(box: Any, caption: str) -> str:
+    """Informational: does the caption box now hold the start of the caption? Never raises."""
+    try:
+        try:
+            text = str(box.inner_text(timeout=2000) or "")
+        except Exception:
+            text = str(box.input_value(timeout=2000) or "")
+    except Exception:
+        return "caption_readback_unavailable"
+    want = " ".join(str(caption).split())[:20]
+    return "caption_readback_ok" if want and want in " ".join(text.split()) else "caption_readback_mismatch"
+
+
+def _publish_control_probe(page: Any, sel: Selectors) -> str:
+    """Informational: how many publish controls the selector matches after staging (no click)."""
+    try:
+        return f"publish_control_x{int(page.locator(sel.publish).count())}"
+    except Exception:
+        return "publish_control_unreadable"
+
+
 def _count(locator: Any) -> int:
     return int(locator.count())
 
@@ -227,6 +263,10 @@ def select_meta_destination(page: Any, platform: str, timeout_ms: int = 60000) -
     other = "instagram" if platform == "facebook" else "facebook"
 
     combo = page.locator(META_POST_TO_COMBOBOX)
+    # The composer renders after domcontentloaded: wait for the picker before judging it (live 2026-12-13).
+    combo_deadline = time.monotonic() + max(timeout_ms, 0) / 1000.0
+    while _count(combo) == 0 and time.monotonic() < combo_deadline:
+        time.sleep(0.25)
     if _count(combo) != 1:
         raise DestinationError("META_DESTINATION_COMBOBOX_NOT_UNIQUE")
     combo = combo.first
@@ -294,6 +334,36 @@ def _switch_state(toggle: Any) -> bool | None:
     return checked if isinstance(checked, bool) else None
 
 
+def _confirm_story_off_dialog(page: Any, timeout_ms: int) -> bool:
+    """Confirm the "Stop sharing to Facebook Story" dialog for THIS post only. Returns False if no dialog showed.
+
+    Fail closed (StoryToggleError) unless the dialog has exactly one "Once" radio that is selected, exactly one
+    "Always" radio that is NOT selected (so "Stop sharing all posts" is never applied) and exactly one Confirm button.
+    """
+    heading = page.locator(META_STORY_CONFIRM_HEADING)
+    deadline = time.monotonic() + max(STORY_CONFIRM_WAIT_MS, 0) / 1000.0
+    while _count(heading) == 0 and time.monotonic() < deadline:
+        time.sleep(0.25)
+    if _count(heading) == 0:
+        return False
+    dialog = page.locator(META_STORY_CONFIRM_DIALOG)
+    dialog = dialog.last if hasattr(dialog, "last") else dialog
+    once = dialog.locator(META_STORY_CONFIRM_ONCE)
+    always = dialog.locator(META_STORY_CONFIRM_ALWAYS)
+    confirm = dialog.locator(META_STORY_CONFIRM_BUTTON)
+    if _count(once) != 1 or _count(always) != 1 or _count(confirm) != 1:
+        raise StoryToggleError("STORY_CONFIRM_DIALOG_UNEXPECTED")
+    if _attr(once, "aria-checked").lower() != "true" or _attr(always, "aria-checked").lower() != "false":
+        raise StoryToggleError("STORY_CONFIRM_WRONG_CHOICE")
+    confirm.first.click(timeout=timeout_ms)
+    gone = time.monotonic() + max(STORY_CONFIRM_WAIT_MS, 0) / 1000.0
+    while _count(heading) > 0 and time.monotonic() < gone:
+        time.sleep(0.25)
+    if _count(heading) > 0:
+        raise StoryToggleError("STORY_CONFIRM_STILL_OPEN")
+    return True
+
+
 def ensure_facebook_story_toggle(page: Any, *, share_to_story: bool = False, timeout_ms: int = 60000) -> str:
     """Set and verify the Meta composer "Share to Facebook Story" switch for a Facebook post.
 
@@ -321,6 +391,8 @@ def ensure_facebook_story_toggle(page: Any, *, share_to_story: bool = False, tim
     want = bool(share_to_story)
     if state != want:
         toggle.click(timeout=timeout_ms)
+        if not want:
+            _confirm_story_off_dialog(page, timeout_ms)
         state = _switch_state(toggle)
         if state is None:
             raise StoryToggleError("STORY_TOGGLE_UNREADABLE")
@@ -382,16 +454,26 @@ def _run_adapter(
                 result.reason = f"STORY_TOGGLE_FAILED:{exc}"
                 return result
         if sel.add_media:
-            page.locator(sel.add_media).first.click(timeout=timeout_ms)
+            # Meta has no persistent <input type=file>: clicking "Add photo/video" opens the native chooser
+            # (verified live 2026-12-13: 0 file inputs before and after the click). Intercept it instead.
+            with page.expect_file_chooser(timeout=timeout_ms) as chooser_info:
+                page.locator(sel.add_media).first.click(timeout=timeout_ms)
+            chooser_info.value.set_files(media_path)
             result.steps.append("add_media")
-        page.locator(sel.file_input).first.set_input_files(media_path, timeout=timeout_ms)
-        result.steps.append("upload")
+            result.steps.append("upload")
+        elif media_path or platform != "x":
+            page.locator(sel.file_input).first.set_input_files(media_path, timeout=timeout_ms)
+            result.steps.append("upload")
+        else:
+            result.steps.append("text_only")  # only X may stage a text-only post
         box = page.locator(sel.caption).first
         box.click(timeout=timeout_ms)
         method = _fill_caption(page, box, caption, timeout_ms)
         result.steps.append("caption" if method == "fill" else "caption_insert_text")
         allowed, why = live_allowed(platform, config, cli_live)
         if stage_only or not allowed:
+            result.steps.append(_caption_readback(box, caption))  # informational, staging runs only
+            result.steps.append(_publish_control_probe(page, sel))  # presence only; never clicked here
             result.staged = True
             result.reason = "STAGE_ONLY" if stage_only else why
             return result

@@ -5,6 +5,12 @@ import pytest
 from tools import social_composer_adapters as sca
 
 
+@pytest.fixture(autouse=True)
+def _no_dialog_wait(monkeypatch):
+    """The fake DOM never opens the Story confirm dialog late; do not sleep waiting for it."""
+    monkeypatch.setattr(sca, "STORY_CONFIRM_WAIT_MS", 0)
+
+
 class FakeKeyboard:
     def __init__(self, page):
         self.page = page
@@ -22,6 +28,7 @@ class FakeLocator:
     def __init__(self, page, sel, kind="generic", index=None):
         self.page, self.sel, self.kind, self.index = page, sel, kind, index
         self.first = self
+        self.last = self
 
     # --- collection helpers -------------------------------------------------
     def _options(self):
@@ -34,6 +41,12 @@ class FakeLocator:
             return len(self._options())
         if self.kind == "story":
             return self.page.story["count"]
+        if self.kind == "story_heading":
+            return 1 if self.page.story.get("dialog") else 0
+        if self.kind == "story_dialog":
+            return 1 if self.page.story.get("dialog") else 0
+        if self.kind in ("story_radio", "story_confirm"):
+            return self.page.story.get("dialog_missing", {}).get(self.kind + ":" + self.sel, 1)
         if self.kind == "badge":
             opt = self._options()[self.index]
             return 1 if opt["platform"] == self.sel else 0
@@ -43,6 +56,11 @@ class FakeLocator:
         return FakeLocator(self.page, self.sel, "option", i)
 
     def locator(self, sel):
+        if self.kind == "story_dialog":
+            if sel in (sca.META_STORY_CONFIRM_ONCE, sca.META_STORY_CONFIRM_ALWAYS):
+                return FakeLocator(self.page, sel, "story_radio")
+            if sel == sca.META_STORY_CONFIRM_BUTTON:
+                return FakeLocator(self.page, sel, "story_confirm")
         if self.kind == "option":
             for plat, badge in sca.META_PLATFORM_BADGE.items():
                 if sel == badge:
@@ -57,6 +75,8 @@ class FakeLocator:
             if opt.get("unreadable"):
                 return None
             return "true" if opt["selected"] else "false"
+        if self.kind == "story_radio" and name == "aria-checked":
+            return "true" if self.page.story["dialog_choice"].get(self.sel) else "false"
         if self.kind == "story" and name == "aria-checked":
             st = self.page.story
             if st.get("unreadable"):
@@ -86,11 +106,18 @@ class FakeLocator:
 
     # --- actions ------------------------------------------------------------
     def click(self, timeout=None):
+        if self.kind == "story_confirm":
+            self.page.log.append(("story_confirm_click",))
+            self.page.story["dialog"] = False
+            self.page.story["checked"] = False
+            return
         if self.kind == "story":
             self.page.log.append(("story_click",))
             hook = self.page.story.get("on_click")
             if hook is not None:
                 hook(self.page)
+            elif self.page.story.get("needs_confirm") and self.page.story["checked"]:
+                self.page.story["dialog"] = True  # the switch stays on until the dialog is confirmed
             elif not self.page.story.get("stuck"):
                 self.page.story["checked"] = not self.page.story["checked"]
             return
@@ -151,7 +178,8 @@ class FakePage:
         self.confirm_url_override = confirm_url_override
         self.keyboard = FakeKeyboard(self)
         # Meta "Share to Facebook Story" switch: ON by default, as seen live on 2026-12-13.
-        self.story = {"count": 1, "checked": True}
+        self.story = {"count": 1, "checked": True,
+                      "dialog_choice": {sca.META_STORY_CONFIRM_ONCE: True, sca.META_STORY_CONFIRM_ALWAYS: False}}
         if story:
             self.story.update(story)
 
@@ -160,6 +188,10 @@ class FakePage:
         self.url = self.landing_url or url
 
     def locator(self, sel):
+        if sel == sca.META_STORY_CONFIRM_HEADING:
+            return FakeLocator(self, sel, "story_heading")
+        if sel == sca.META_STORY_CONFIRM_DIALOG:
+            return FakeLocator(self, sel, "story_dialog")
         if sel == sca.META_FACEBOOK_STORY_TOGGLE:
             loc = FakeLocator(self, sel, "story")
             return loc
@@ -171,6 +203,9 @@ class FakePage:
             return loc
         return FakeLocator(self, sel)
 
+    def expect_file_chooser(self, timeout=None):
+        return FakeChooserCtx(self)
+
     def wait_for_url(self, pred, timeout=None):
         if self.confirm_url_override is not None:
             self.url = self.confirm_url_override
@@ -179,6 +214,29 @@ class FakePage:
 
     def close(self):
         self.closed = True
+
+
+class FakeChooser:
+    """Meta opens a native file chooser (no <input type=file> in the DOM); uploads go through set_files."""
+
+    def __init__(self, page):
+        self.page = page
+
+    def set_files(self, path):
+        FakeLocator(self.page, sca.SELECTORS["facebook"].file_input).set_input_files(path)
+
+
+class FakeChooserCtx:
+    def __init__(self, page):
+        self.page = page
+        self.value = FakeChooser(page)
+
+    def __enter__(self):
+        self.page.log.append(("chooser_armed",))
+        return self
+
+    def __exit__(self, *exc):
+        return False
 
 
 class FakeContext:
@@ -253,6 +311,21 @@ def test_meta_clicks_add_media_before_upload():
     sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c", config={})
     kinds = [e[0] + ":" + e[1] for e in page.log if e[0] in ("click", "upload")]
     assert kinds.index("click:" + sel.add_media) < kinds.index("upload:" + sel.file_input)
+
+
+def test_meta_uploads_through_the_file_chooser_armed_before_the_click():
+    sel = sca.SELECTORS["facebook"]
+    page = meta_page("facebook")
+    out = sca.run_adapter("facebook", FakeContext(page), "m.png", "c", config={}, stage_only=True)
+    assert out["staged"] is True and out["steps"].index("add_media") < out["steps"].index("upload")
+    log = page.log
+    assert log.index(("chooser_armed",)) < log.index(("click", sel.add_media)) < log.index(("upload", sel.file_input, "m.png"))
+    assert out["steps"].count("upload") == 1
+
+
+def test_tiktok_publish_selector_cannot_match_the_posts_nav_button():
+    pub = sca.SELECTORS["tiktok"].publish
+    assert pub == 'button[data-e2e="post_video_button"]' and "has-text" not in pub
 
 
 def test_signed_out_stops_before_upload():
@@ -420,7 +493,7 @@ def test_fail_closed_when_post_to_combobox_not_unique():
     meta = default_meta()
     meta["combos"] = 0
     page = meta_page("instagram", meta=meta)
-    out = sca.run_adapter("instagram", FakeContext(page), "m.mp4", "c", config=LIVE_CFG, cli_live=True)
+    out = sca.run_adapter("instagram", FakeContext(page), "m.mp4", "c", config=LIVE_CFG, cli_live=True, timeout_ms=0)
     _assert_destination_failed(page, out, "instagram")
     assert "META_DESTINATION_COMBOBOX_NOT_UNIQUE" in out["reason"]
 
@@ -488,6 +561,22 @@ def test_non_meta_platforms_skip_destination_step():
         page = FakePage("")
         out = sca.run_adapter(platform, FakeContext(page), "m.mp4", "c", config={})
         assert not any(s.startswith("destination") for s in out["steps"])
+
+
+def test_x_may_stage_a_text_only_post_but_other_platforms_still_upload():
+    out = sca.run_adapter("x", FakeContext(FakePage("")), "", "c", config={}, stage_only=True)
+    assert out["staged"] is True and "text_only" in out["steps"] and "upload" not in out["steps"]
+    out = sca.run_adapter("tiktok", FakeContext(FakePage("")), "", "c", config={}, stage_only=True)
+    assert "upload" in out["steps"] and "text_only" not in out["steps"]
+
+
+def test_staging_reports_informational_caption_readback_and_publish_presence_without_clicking():
+    page = FakePage("")
+    out = sca.run_adapter("tiktok", FakeContext(page), "m.mp4", "c", config={}, stage_only=True)
+    assert out["staged"] is True and not out["posted"]
+    assert any(s.startswith("caption_readback_") for s in out["steps"])
+    assert any(s.startswith("publish_control_") for s in out["steps"])
+    assert not clicked(page, sca.SELECTORS["tiktok"].publish)
 
 
 # ---------------------------------------------------------------- 3. contenteditable caption fallback
@@ -598,7 +687,8 @@ def test_story_call_override_false_beats_config_true():
 
 def test_story_override_true_accepts_absent_toggle():
     page = meta_page("facebook", story={"count": 0})
-    out = sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c", config={}, share_to_facebook_story=True)
+    out = sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c", config={}, share_to_facebook_story=True,
+                           timeout_ms=0)
     assert out["staged"] is True and "story_toggle_absent" in out["steps"]
 
 
@@ -707,3 +797,41 @@ def test_story_helper_direct_default_and_override():
     with pytest.raises(sca.StoryToggleError):
         bad = meta_page("facebook", story={"count": 0})
         sca.ensure_facebook_story_toggle(bad, timeout_ms=0)
+
+
+# ---------------------------------------------------------------- Story confirm dialog (live DOM 2026-12-13)
+
+def test_story_off_confirms_the_dialog_for_this_post_only_then_verifies_off():
+    page = meta_page("facebook", story={"needs_confirm": True})
+    out = sca.run_adapter("facebook", FakeContext(page), "m.png", "c", config={}, stage_only=True)
+    assert out["staged"] is True and "story_off" in out["steps"]
+    assert ("story_confirm_click",) in page.log and page.story["checked"] is False and page.story["dialog"] is False
+
+
+@pytest.mark.parametrize("choice", [
+    {sca.META_STORY_CONFIRM_ONCE: False, sca.META_STORY_CONFIRM_ALWAYS: False},
+    {sca.META_STORY_CONFIRM_ONCE: True, sca.META_STORY_CONFIRM_ALWAYS: True},
+    {sca.META_STORY_CONFIRM_ONCE: False, sca.META_STORY_CONFIRM_ALWAYS: True},
+])
+def test_story_confirm_never_applied_when_always_or_wrong_choice_is_selected(choice):
+    page = meta_page("facebook", story={"needs_confirm": True, "dialog_choice": choice})
+    out = sca.run_adapter("facebook", FakeContext(page), "m.png", "c", config=LIVE_CFG, cli_live=True, timeout_ms=0)
+    _assert_story_failed(page, out, "STORY_CONFIRM_WRONG_CHOICE")
+    assert ("story_confirm_click",) not in page.log
+
+
+@pytest.mark.parametrize("missing", [
+    "story_radio:" + sca.META_STORY_CONFIRM_ONCE,
+    "story_radio:" + sca.META_STORY_CONFIRM_ALWAYS,
+    "story_confirm:" + sca.META_STORY_CONFIRM_BUTTON,
+])
+def test_story_confirm_fails_closed_when_the_dialog_layout_is_unexpected(missing):
+    page = meta_page("facebook", story={"needs_confirm": True, "dialog_missing": {missing: 0}})
+    out = sca.run_adapter("facebook", FakeContext(page), "m.png", "c", config=LIVE_CFG, cli_live=True, timeout_ms=0)
+    _assert_story_failed(page, out, "STORY_CONFIRM_DIALOG_UNEXPECTED")
+    assert ("story_confirm_click",) not in page.log
+
+
+def test_story_confirm_selectors_never_target_the_always_radio_for_clicks():
+    assert 'value="Once"' in sca.META_STORY_CONFIRM_ONCE and 'value="Always"' in sca.META_STORY_CONFIRM_ALWAYS
+    assert sca.META_STORY_CONFIRM_BUTTON == 'div[role="button"]:has-text("Confirm")'
