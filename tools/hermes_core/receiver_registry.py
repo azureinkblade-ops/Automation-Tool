@@ -19,6 +19,18 @@ class DisabledReceiverError(ReceiverError):
     pass
 
 
+class InvalidReceiverRegistryError(ReceiverError):
+    pass
+
+
+class UnregisteredReceiverAdapterError(ReceiverError):
+    pass
+
+
+class ReceiverAdapterBindingError(ReceiverError):
+    pass
+
+
 @dataclass(frozen=True)
 class ReceiverDescriptor:
     receiver_id: str
@@ -89,18 +101,36 @@ class ReceiverRegistry:
         return None
 
     def get_adapter(self, receiver_id: str) -> ReceiverAdapter:
+        if not self.verify_hash():
+            raise InvalidReceiverRegistryError("receiver registry hash mismatch")
         desc = self.get_receiver(receiver_id)
         if desc is None:
             raise UnknownReceiverError(f"Unknown: {receiver_id}")
+        if not desc.verify_hash():
+            raise InvalidReceiverRegistryError("receiver descriptor hash mismatch")
         if not desc.enabled:
             raise DisabledReceiverError(f"Disabled: {receiver_id}")
-        return _ADAPTER_FACTORY[receiver_id]()
+        adapter_cls = _ADAPTER_FACTORY.get(receiver_id)
+        if adapter_cls is None:
+            raise UnregisteredReceiverAdapterError(f"No adapter registered: {receiver_id}")
+        adapter = adapter_cls()
+        if (not isinstance(adapter, ReceiverAdapter)
+                or adapter.receiver_id != desc.receiver_id
+                or adapter.receiver_version != desc.receiver_version
+                or adapter.adapter_version != desc.adapter_version):
+            raise ReceiverAdapterBindingError(f"Adapter binding mismatch: {receiver_id}")
+        return adapter
 
 
 _ADAPTER_FACTORY: dict[str, type[ReceiverAdapter]] = {}
 
 
 def register_adapter(receiver_id: str, adapter_cls: type[ReceiverAdapter]) -> None:
+    if type(receiver_id) is not str or not receiver_id or not isinstance(adapter_cls, type):
+        raise ReceiverAdapterBindingError("valid receiver ID and adapter class required")
+    existing = _ADAPTER_FACTORY.get(receiver_id)
+    if existing is not None and existing is not adapter_cls:
+        raise ReceiverAdapterBindingError(f"Adapter already registered: {receiver_id}")
     _ADAPTER_FACTORY[receiver_id] = adapter_cls
 
 
@@ -128,7 +158,7 @@ def build_receiver_descriptor(
         executable_path=executable_path, expected_sha256=expected_sha256,
         expected_version=expected_version, transport_contract_id=transport_contract_id,
         approval_policy=approval_policy, sandbox_policy=sandbox_policy,
-        allowed_operations=list(allowed_operations), capabilities=list(capabilities),
+        allowed_operations=tuple(allowed_operations), capabilities=tuple(capabilities),
         enabled=enabled, registration_source=registration_source,
         registration_version=registration_version, descriptor_hash="",
     )
@@ -148,7 +178,18 @@ def build_receiver_descriptor(
 def build_receiver_registry(
     *, registry_version: str, receivers: Sequence[ReceiverDescriptor],
 ) -> ReceiverRegistry:
-    r = ReceiverRegistry(registry_version=registry_version, registry_hash="", receivers=list(receivers))
+    if type(registry_version) is not str or not registry_version:
+        raise InvalidReceiverRegistryError("registry version required")
+    entries = tuple(receivers)
+    seen = set()
+    for descriptor in entries:
+        if (type(descriptor) is not ReceiverDescriptor
+                or not descriptor.verify_hash()
+                or not descriptor.receiver_id
+                or descriptor.receiver_id in seen):
+            raise InvalidReceiverRegistryError("invalid or duplicate receiver descriptor")
+        seen.add(descriptor.receiver_id)
+    r = ReceiverRegistry(registry_version=registry_version, registry_hash="", receivers=entries)
     h = sha256_payload(r.to_canonical_dict())
     return ReceiverRegistry(registry_version=r.registry_version, registry_hash=h, receivers=r.receivers)
 

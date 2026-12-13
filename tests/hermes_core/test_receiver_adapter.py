@@ -1,6 +1,8 @@
 """Tests for receiver-neutral adapter protocol and registry."""
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 from tools.hermes_core.receiver_adapter import (
     BinaryIdentity,
@@ -13,11 +15,16 @@ from tools.hermes_core.receiver_adapter import (
     VerifiedResult,
 )
 from tools.hermes_core.receiver_registry import (
+    InvalidReceiverRegistryError,
+    ReceiverAdapterBindingError,
     ReceiverDescriptor,
     ReceiverRegistry,
+    UnregisteredReceiverAdapterError,
     UnknownReceiverError,
+    _ADAPTER_FACTORY,
     build_receiver_descriptor,
     build_receiver_registry,
+    register_adapter,
 )
 
 
@@ -46,6 +53,18 @@ class DummyAdapter:
         return InvocationRecord(idempotency_key, "r1", "PREPARED", None, None, "h"*64), ["d"], False
     def execute(self, *, idempotency_key, launch_attempt_id, delegation_id, stdin_data):
         return ExecutionOutcome(True, False, InvocationRecord("k","r","T","T",1,"hh"), VerifiedResult(True, {}))
+
+
+def candidate_descriptor(receiver_id="dummy", *, enabled=True):
+    return build_receiver_descriptor(
+        receiver_id=receiver_id, receiver_class="TEST",
+        receiver_version="1.0", adapter_version="1.0",
+        executable_path=r"C:\test\dummy.exe", expected_sha256="a" * 64,
+        expected_version="1.0", transport_contract_id="test/v1",
+        approval_policy="never", sandbox_policy="read-only",
+        allowed_operations=[], capabilities=[], enabled=enabled,
+        registration_source="test", registration_version="1",
+    )
 
 
 class TestReceiverDescriptor:
@@ -100,6 +119,45 @@ class TestReceiverDescriptor:
 
 
 class TestReceiverRegistry:
+    def test_registration_cannot_replace_existing_adapter(self, monkeypatch):
+        monkeypatch.setitem(_ADAPTER_FACTORY, "dummy", DummyAdapter)
+        register_adapter("dummy", DummyAdapter)
+        with pytest.raises(ReceiverAdapterBindingError, match="already registered"):
+            register_adapter("dummy", type("OtherAdapter", (), {}))
+        assert _ADAPTER_FACTORY["dummy"] is DummyAdapter
+
+    def test_rejects_duplicate_descriptors(self):
+        descriptor = candidate_descriptor()
+        with pytest.raises(InvalidReceiverRegistryError, match="duplicate"):
+            build_receiver_registry(registry_version="1", receivers=[descriptor, descriptor])
+
+    def test_rejects_tampered_descriptor(self):
+        descriptor = replace(candidate_descriptor(), receiver_version="2.0")
+        with pytest.raises(InvalidReceiverRegistryError, match="descriptor"):
+            build_receiver_registry(registry_version="1", receivers=[descriptor])
+
+    def test_missing_adapter_fails_closed(self):
+        registry = build_receiver_registry(
+            registry_version="1", receivers=[candidate_descriptor("new-agent")]
+        )
+        with pytest.raises(UnregisteredReceiverAdapterError, match="No adapter"):
+            registry.get_adapter("new-agent")
+
+    def test_mismatched_adapter_fails_closed(self, monkeypatch):
+        registry = build_receiver_registry(
+            registry_version="1", receivers=[candidate_descriptor("new-agent")]
+        )
+        monkeypatch.setitem(_ADAPTER_FACTORY, "new-agent", DummyAdapter)
+        with pytest.raises(ReceiverAdapterBindingError, match="mismatch"):
+            registry.get_adapter("new-agent")
+
+    def test_matched_adapter_uses_explicit_registration(self, monkeypatch):
+        registry = build_receiver_registry(
+            registry_version="1", receivers=[candidate_descriptor()]
+        )
+        monkeypatch.setitem(_ADAPTER_FACTORY, "dummy", DummyAdapter)
+        assert isinstance(registry.get_adapter("dummy"), DummyAdapter)
+
     def test_build_registry(self):
         d = build_receiver_descriptor(
             receiver_id="opencode-cli-agent", receiver_class="OPENCODE",
