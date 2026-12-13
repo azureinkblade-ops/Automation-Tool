@@ -32,6 +32,8 @@ class FakeLocator:
             return self.page.meta.get("combos", 1) if self.page.meta is not None else 0
         if self.kind == "options":
             return len(self._options())
+        if self.kind == "story":
+            return self.page.story["count"]
         if self.kind == "badge":
             opt = self._options()[self.index]
             return 1 if opt["platform"] == self.sel else 0
@@ -55,9 +57,23 @@ class FakeLocator:
             if opt.get("unreadable"):
                 return None
             return "true" if opt["selected"] else "false"
+        if self.kind == "story" and name == "aria-checked":
+            st = self.page.story
+            if st.get("unreadable"):
+                return None
+            if st.get("aria") is not None:
+                return st["aria"]
+            return "true" if st["checked"] else "false"
         if self.sel == self.page.caption_sel and name == "contenteditable":
             return "true" if self.page.contenteditable else None
         return None
+
+    def is_checked(self, timeout=None):
+        if self.kind == "story":
+            if self.page.story.get("unreadable"):
+                raise RuntimeError("state unreadable")
+            return self.page.story["checked"]
+        raise RuntimeError("not a checkbox")
 
     def inner_text(self, timeout=None):
         if self.kind == "option":
@@ -70,6 +86,14 @@ class FakeLocator:
 
     # --- actions ------------------------------------------------------------
     def click(self, timeout=None):
+        if self.kind == "story":
+            self.page.log.append(("story_click",))
+            hook = self.page.story.get("on_click")
+            if hook is not None:
+                hook(self.page)
+            elif not self.page.story.get("stuck"):
+                self.page.story["checked"] = not self.page.story["checked"]
+            return
         if self.kind == "combo":
             self.page.log.append(("click", "post_to_combobox"))
             self.page.meta["expanded"] = not self.page.meta["expanded"]
@@ -111,7 +135,8 @@ def default_meta():
 
 class FakePage:
     def __init__(self, landing_url, publish_sel="", after_publish_url="", fail_on=(), meta=None,
-                 caption_sel="", fill_raises=False, contenteditable=True, confirm_url_override=None):
+                 caption_sel="", fill_raises=False, contenteditable=True, confirm_url_override=None,
+                 story=None):
         self.url = ""
         self.landing_url = landing_url
         self.publish_sel = publish_sel
@@ -125,12 +150,19 @@ class FakePage:
         self.contenteditable = contenteditable
         self.confirm_url_override = confirm_url_override
         self.keyboard = FakeKeyboard(self)
+        # Meta "Share to Facebook Story" switch: ON by default, as seen live on 2026-12-13.
+        self.story = {"count": 1, "checked": True}
+        if story:
+            self.story.update(story)
 
     def goto(self, url, **kw):
         self.log.append(("goto", url))
         self.url = self.landing_url or url
 
     def locator(self, sel):
+        if sel == sca.META_FACEBOOK_STORY_TOGGLE:
+            loc = FakeLocator(self, sel, "story")
+            return loc
         if self.meta is not None and sel == sca.META_POST_TO_COMBOBOX:
             return FakeLocator(self, sel, "combo")
         if self.meta is not None and sel == sca.META_DESTINATION_OPTIONS:
@@ -487,3 +519,191 @@ def test_caption_fill_success_does_not_type():
     out = sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c", config={})
     assert "caption" in out["steps"]
     assert not any(e[0] == "insert_text" for e in page.log)
+
+
+# ---------------------------------------------------------------- 4. Facebook "Share to Facebook Story"
+
+def story_clicks(page):
+    return sum(1 for e in page.log if e[0] == "story_click")
+
+
+def test_story_selector_matches_live_dom():
+    assert sca.META_FACEBOOK_STORY_TOGGLE == (
+        'input[type="checkbox"][role="switch"][aria-label="Share to Facebook Story"]')
+
+
+def test_story_default_turns_off_checked_toggle_during_staging_and_before_publish():
+    sel = sca.SELECTORS["facebook"]
+    page = meta_page("facebook", after_publish_url="https://business.facebook.com/latest/posts/published_posts")
+    out = sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c", config=LIVE_CFG, cli_live=True)
+    assert out["posted"] is True
+    assert page.story["checked"] is False
+    assert story_clicks(page) == 1  # turned off once; re-verify before Publish does not click again
+    assert out["steps"].index("destination_facebook") < out["steps"].index("story_off") < out["steps"].index("upload")
+    assert out["steps"].index("story_reverified") < out["steps"].index("publish_clicked")
+    assert clicked(page, sel.publish)
+
+
+def test_story_default_staging_only_also_turns_toggle_off():
+    sel = sca.SELECTORS["facebook"]
+    page = meta_page("facebook")
+    out = sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c", config={})
+    assert out["staged"] is True and out["posted"] is False
+    assert page.story["checked"] is False and "story_off" in out["steps"]
+    assert "story_reverified" not in out["steps"]
+    assert not clicked(page, sel.publish)
+
+
+def test_story_already_unchecked_stays_unchecked_without_click():
+    page = meta_page("facebook", story={"checked": False},
+                     after_publish_url="https://business.facebook.com/latest/posts/published_posts")
+    out = sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c", config=LIVE_CFG, cli_live=True)
+    assert out["posted"] is True
+    assert page.story["checked"] is False and story_clicks(page) == 0
+
+
+def test_story_state_read_from_is_checked_when_aria_checked_absent():
+    page = meta_page("facebook", story={"aria": ""})
+    out = sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c", config={})
+    assert out["staged"] is True and page.story["checked"] is False and story_clicks(page) == 1
+
+
+def test_story_override_true_per_call_keeps_story_enabled():
+    page = meta_page("facebook", after_publish_url="https://business.facebook.com/latest/posts/published_posts")
+    out = sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c", config=LIVE_CFG, cli_live=True,
+                          share_to_facebook_story=True)
+    assert out["posted"] is True
+    assert page.story["checked"] is True and story_clicks(page) == 0
+    assert "story_on" in out["steps"]
+
+
+def test_story_override_true_in_config_keeps_story_enabled():
+    page = meta_page("facebook")
+    out = sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c", config={"share_to_facebook_story": True})
+    assert out["staged"] is True and page.story["checked"] is True and story_clicks(page) == 0
+
+
+def test_story_override_true_turns_unchecked_toggle_on():
+    page = meta_page("facebook", story={"checked": False})
+    out = sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c", config={}, share_to_facebook_story=True)
+    assert out["staged"] is True and page.story["checked"] is True and story_clicks(page) == 1
+
+
+def test_story_call_override_false_beats_config_true():
+    page = meta_page("facebook")
+    out = sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c",
+                          config={"share_to_facebook_story": True}, share_to_facebook_story=False)
+    assert out["staged"] is True and page.story["checked"] is False
+
+
+def test_story_override_true_accepts_absent_toggle():
+    page = meta_page("facebook", story={"count": 0})
+    out = sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c", config={}, share_to_facebook_story=True)
+    assert out["staged"] is True and "story_toggle_absent" in out["steps"]
+
+
+def _assert_story_failed(page, out, code):
+    sel = sca.SELECTORS["facebook"]
+    assert out["staged"] is False and out["posted"] is False
+    assert out["reason"].startswith("STORY_TOGGLE_FAILED:"), out["reason"]
+    assert code in out["reason"]
+    assert not clicked(page, sel.publish)
+    assert page.closed
+
+
+def test_story_fail_closed_when_toggle_missing():
+    page = meta_page("facebook", story={"count": 0})
+    out = sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c", config=LIVE_CFG, cli_live=True, timeout_ms=0)
+    _assert_story_failed(page, out, "STORY_TOGGLE_MISSING")
+    assert not any(e[0] == "upload" for e in page.log)
+
+
+def test_story_fail_closed_when_toggle_ambiguous():
+    page = meta_page("facebook", story={"count": 2})
+    out = sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c", config=LIVE_CFG, cli_live=True)
+    _assert_story_failed(page, out, "STORY_TOGGLE_AMBIGUOUS")
+    assert story_clicks(page) == 0
+
+
+@pytest.mark.parametrize("story", [{"unreadable": True}, {"aria": "mixed"}])
+def test_story_fail_closed_when_toggle_unreadable(story):
+    page = meta_page("facebook", story=story)
+    out = sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c", config=LIVE_CFG, cli_live=True)
+    _assert_story_failed(page, out, "STORY_TOGGLE_UNREADABLE")
+    assert story_clicks(page) == 0
+
+
+def test_story_fail_closed_when_toggle_stays_checked_after_click():
+    page = meta_page("facebook", story={"stuck": True})
+    out = sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c", config=LIVE_CFG, cli_live=True)
+    _assert_story_failed(page, out, "STORY_TOGGLE_STILL_CHECKED")
+    assert story_clicks(page) == 1 and page.story["checked"] is True
+
+
+def test_story_fail_closed_when_override_true_but_toggle_will_not_turn_on():
+    page = meta_page("facebook", story={"checked": False, "stuck": True})
+    out = sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c", config=LIVE_CFG, cli_live=True,
+                          share_to_facebook_story=True)
+    _assert_story_failed(page, out, "STORY_TOGGLE_NOT_CHECKED")
+
+
+def test_story_fail_closed_when_toggle_turned_back_on_before_publish():
+    sel = sca.SELECTORS["facebook"]
+    page = meta_page("facebook", after_publish_url="https://business.facebook.com/latest/posts/published_posts")
+    orig_fill = FakeLocator.fill
+
+    def fill_and_reenable_story(self, text, timeout=None):
+        orig_fill(self, text, timeout)
+        if self.sel == sel.caption:
+            page.story["checked"] = True
+            page.story["stuck"] = True
+    FakeLocator.fill = fill_and_reenable_story
+    try:
+        out = sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c", config=LIVE_CFG, cli_live=True)
+    finally:
+        FakeLocator.fill = orig_fill
+    _assert_story_failed(page, out, "STORY_TOGGLE_STILL_CHECKED")
+    assert "story_off" in out["steps"] and "story_reverified" not in out["steps"]
+
+
+def test_story_reenabled_before_publish_is_turned_off_again_then_published():
+    page = meta_page("facebook", after_publish_url="https://business.facebook.com/latest/posts/published_posts")
+    sel = sca.SELECTORS["facebook"]
+    orig_fill = FakeLocator.fill
+
+    def fill_and_reenable_story(self, text, timeout=None):
+        orig_fill(self, text, timeout)
+        if self.sel == sel.caption:
+            page.story["checked"] = True
+    FakeLocator.fill = fill_and_reenable_story
+    try:
+        out = sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c", config=LIVE_CFG, cli_live=True)
+    finally:
+        FakeLocator.fill = orig_fill
+    assert out["posted"] is True and page.story["checked"] is False and story_clicks(page) == 2
+
+
+@pytest.mark.parametrize("platform", ["instagram", "tiktok", "x"])
+def test_story_toggle_untouched_on_non_facebook_platforms(platform):
+    sel = sca.SELECTORS[platform]
+    if platform == "instagram":
+        page = meta_page("instagram", after_publish_url="https://business.facebook.com/latest/posts/published_posts")
+    else:
+        page = FakePage("", publish_sel=sel.publish,
+                        after_publish_url="https://x.com/a/status/1" if platform == "x"
+                        else "https://www.tiktok.com/tiktokstudio/content")
+    out = sca.run_adapter(platform, FakeContext(page), "m.mp4", "c", config=LIVE_CFG, cli_live=True)
+    assert out["posted"] is True
+    assert story_clicks(page) == 0 and page.story["checked"] is True
+    assert not any(s.startswith("story") for s in out["steps"])
+
+
+def test_story_helper_direct_default_and_override():
+    page = meta_page("facebook")
+    assert sca.ensure_facebook_story_toggle(page) == "story_off"
+    assert page.story["checked"] is False
+    assert sca.ensure_facebook_story_toggle(page, share_to_story=True) == "story_on"
+    assert page.story["checked"] is True
+    with pytest.raises(sca.StoryToggleError):
+        bad = meta_page("facebook", story={"count": 0})
+        sca.ensure_facebook_story_toggle(bad, timeout_ms=0)

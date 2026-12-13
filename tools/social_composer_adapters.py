@@ -12,6 +12,9 @@ Selectors were read-only verified on 2026-12-13 (composer pages signed in, no cl
                                         badged with img[alt="Facebook"] / img[alt="Instagram"]
                                         (plus Facebook Group rows, unselected by default). By default
                                         both the Facebook Page and the Instagram account are selected.
+                                        "Share to Facebook Story" is input[type=checkbox][role=switch]
+                                        [aria-label="Share to Facebook Story"] (state in aria-checked /
+                                        checked); it was ON (aria-checked="true") by default.
   X /compose/post                     : input[data-testid=fileInput], div[data-testid=tweetTextarea_0],
                                         button[data-testid=tweetButton].
 
@@ -21,6 +24,12 @@ platform listed in verified_adapters, and for X also auto_post_x: true. For Meta
 instagram) the shared composer destination is narrowed to ONLY the requested platform before the
 post is considered staged; if that cannot be done and verified, the adapter fails closed and never
 clicks Publish. The adapter only ever closes the tab it opened. Nothing here reads cookies or storage.
+
+Facebook feed posts do not also share to the Facebook Story by default (share_to_facebook_story:
+false, overridable per call or in config). For facebook the "Share to Facebook Story" switch is
+turned off and verified off during staging (after destination selection) and again right before
+Publish on live runs; if it is missing, ambiguous, unreadable or stays on, the adapter fails closed
+(STORY_TOGGLE_FAILED:...) and never clicks Publish.
 """
 from __future__ import annotations
 
@@ -72,6 +81,10 @@ META_POST_TO_COMBOBOX = 'div[role="combobox"][aria-haspopup="listbox"]'
 META_DESTINATION_OPTIONS = '[role="listbox"] [role="option"]'
 META_PLATFORM_BADGE = {"facebook": 'img[alt="Facebook"]', "instagram": 'img[alt="Instagram"]'}
 
+# Meta Business Suite "Share to Facebook Story" switch (read-only verified 2026-12-13, ON by default).
+META_FACEBOOK_STORY_TOGGLE = 'input[type="checkbox"][role="switch"][aria-label="Share to Facebook Story"]'
+
+
 # Genuine post-publish URL markers only. Never include a bare site root such as "facebook.com/":
 # it also matches the composer URL (business.facebook.com/latest/composer).
 POST_URL_MARKERS = {
@@ -92,6 +105,17 @@ class AdapterError(RuntimeError):
 
 class DestinationError(AdapterError):
     """Meta destination could not be narrowed to exactly the requested platform."""
+
+
+class StoryToggleError(AdapterError):
+    """Facebook "Share to Facebook Story" switch could not be set/verified."""
+
+
+def resolve_share_to_facebook_story(config: Mapping[str, Any], override: bool | None = None) -> bool:
+    """Per-call override wins; else config["share_to_facebook_story"]; default False."""
+    if override is not None:
+        return override is True
+    return config.get("share_to_facebook_story") is True
 
 
 def live_allowed(platform: str, config: Mapping[str, Any], cli_live: bool) -> tuple[bool, str]:
@@ -256,6 +280,55 @@ def select_meta_destination(page: Any, platform: str, timeout_ms: int = 60000) -
         combo.click(timeout=timeout_ms)
 
 
+def _switch_state(toggle: Any) -> bool | None:
+    """True/False from aria-checked (falling back to is_checked()); None if unreadable."""
+    aria = _attr(toggle, "aria-checked").strip().lower()
+    if aria in ("true", "false"):
+        return aria == "true"
+    if aria:
+        return None  # e.g. "mixed"
+    try:
+        checked = toggle.is_checked()
+    except Exception:
+        return None
+    return checked if isinstance(checked, bool) else None
+
+
+def ensure_facebook_story_toggle(page: Any, *, share_to_story: bool = False, timeout_ms: int = 60000) -> str:
+    """Set and verify the Meta composer "Share to Facebook Story" switch for a Facebook post.
+
+    share_to_story=False (default): the switch must exist exactly once, is clicked off if it is on,
+    and must then read off. Missing, ambiguous, unreadable or still-on raises StoryToggleError.
+    share_to_story=True: an existing single switch is left on / turned on and verified on; if the
+    switch is absent nothing is shared to Story anyway, so that is accepted. Returns a step label.
+    Never touches Publish.
+    """
+    loc = page.locator(META_FACEBOOK_STORY_TOGGLE)
+    deadline = time.monotonic() + max(timeout_ms, 0) / 1000.0
+    while _count(loc) == 0 and time.monotonic() < deadline:
+        time.sleep(0.25)
+    n = _count(loc)
+    if n == 0:
+        if share_to_story:
+            return "story_toggle_absent"
+        raise StoryToggleError("STORY_TOGGLE_MISSING")
+    if n != 1:
+        raise StoryToggleError("STORY_TOGGLE_AMBIGUOUS")
+    toggle = loc.first if hasattr(loc, "first") else loc
+    state = _switch_state(toggle)
+    if state is None:
+        raise StoryToggleError("STORY_TOGGLE_UNREADABLE")
+    want = bool(share_to_story)
+    if state != want:
+        toggle.click(timeout=timeout_ms)
+        state = _switch_state(toggle)
+        if state is None:
+            raise StoryToggleError("STORY_TOGGLE_UNREADABLE")
+    if state != want:
+        raise StoryToggleError("STORY_TOGGLE_STILL_CHECKED" if not want else "STORY_TOGGLE_NOT_CHECKED")
+    return "story_on" if want else "story_off"
+
+
 def run_adapter(platform: str, context: Any, media_path: str, caption: str, **kwargs: Any) -> dict[str, Any]:
     """Stage (and, only when every gate passes, publish) one post; see _run_adapter."""
     return _run_adapter(platform, context, media_path, caption, **kwargs).as_dict()
@@ -272,6 +345,7 @@ def _run_adapter(
     stage_only: bool = False,
     timeout_ms: int = 60000,
     confirm_timeout_ms: int = 120000,
+    share_to_facebook_story: bool | None = None,
 ) -> AdapterResult:
     """Open a fresh tab in context, stage media + caption, and publish only if every gate passes.
 
@@ -299,6 +373,14 @@ def _run_adapter(
                 result.reason = f"DESTINATION_FAILED:{exc}"
                 return result
             result.steps.append("destination_" + platform)
+        share_story = resolve_share_to_facebook_story(config, share_to_facebook_story)
+        if platform == "facebook":
+            try:
+                result.steps.append(ensure_facebook_story_toggle(page, share_to_story=share_story,
+                                                                 timeout_ms=timeout_ms))
+            except StoryToggleError as exc:
+                result.reason = f"STORY_TOGGLE_FAILED:{exc}"
+                return result
         if sel.add_media:
             page.locator(sel.add_media).first.click(timeout=timeout_ms)
             result.steps.append("add_media")
@@ -321,6 +403,14 @@ def _run_adapter(
                 result.reason = f"DESTINATION_FAILED:{exc}"
                 return result
             result.steps.append("destination_reverified")
+        if platform == "facebook":
+            # Re-verify the Story switch right before publishing in case it changed while staging.
+            try:
+                ensure_facebook_story_toggle(page, share_to_story=share_story, timeout_ms=timeout_ms)
+            except StoryToggleError as exc:
+                result.reason = f"STORY_TOGGLE_FAILED:{exc}"
+                return result
+            result.steps.append("story_reverified")
         result.staged = True
         page.locator(sel.publish).first.click(timeout=timeout_ms)
         result.steps.append("publish_clicked")
