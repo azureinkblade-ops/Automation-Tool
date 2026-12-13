@@ -214,3 +214,12 @@ def _register_kilo_adapter() -> None:
 
 
 _register_kilo_adapter()
+
+
+def _register_opencode_adapter() -> None:
+    from tools.hermes_core.opencode_adapter import OpenCodeReceiverAdapter
+
+    register_adapter("opencode-cli-agent", OpenCodeReceiverAdapter)
+
+
+_register_opencode_adapter()

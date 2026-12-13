@@ -45,7 +45,6 @@ from tools.hermes_core.receiver_adapter import (
     ReceiverTimeoutError,
     VerifiedResult,
 )
-from tools.hermes_core.receiver_registry import register_adapter
 
 PINNED_OPENCODE_PATH = r"C:\Users\David\AppData\Local\hermes\node\node_modules\opencode-ai\bin\opencode.exe"
 PINNED_OPENCODE_SHA256 = "578d7eb3fff2c807fc0dedaab5e5d9177713a9560fa4304db6a0161111e9cc35"
@@ -228,7 +227,7 @@ def _canonical_material(
         "default_receiver": False,
         "failover": "OFF",
         "production_routing": "OFF",
-        "registry_policy": "explicit static initialization via register_adapter()",
+        "registry_policy": "explicit static initialization via _register_opencode_adapter()",
 
         # Task delivery
         "task_delivery_path": "execute(task) -> prepare_invocation(task) -> build_argv(task_message) -> positional argv",
@@ -1134,6 +1133,3 @@ class OpenCodeReceiverAdapter:
             record=record,
             verified_result=verified,
         )
-
-
-register_adapter("opencode-cli-agent", OpenCodeReceiverAdapter)

@@ -119,6 +119,11 @@ class TestReceiverDescriptor:
 
 
 class TestReceiverRegistry:
+    def test_builtin_opencode_adapter_is_registered(self):
+        adapter_cls = _ADAPTER_FACTORY["opencode-cli-agent"]
+        assert adapter_cls.__module__ == "tools.hermes_core.opencode_adapter"
+        assert adapter_cls.__name__ == "OpenCodeReceiverAdapter"
+
     def test_registration_cannot_replace_existing_adapter(self, monkeypatch):
         monkeypatch.setitem(_ADAPTER_FACTORY, "dummy", DummyAdapter)
         register_adapter("dummy", DummyAdapter)
