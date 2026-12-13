@@ -365,7 +365,10 @@ def test_build_short_reel_and_length_check(tmp_path):
     stored = json.loads((work / "reel-result.json").read_text())
     assert stored["sources"] == sources
     assert stored["reel_sha256"] == sha(out)
-    assert reel.check_reel_postable(tmp_path / "scratch")["postable"] is True
+    # This fixture pack has no APPROVED.json: the approval gate (postable_items) must keep the
+    # reel unpostable even though validate_pack passes. The approved path is covered in
+    # tests/test_reel_item_gates.py.
+    assert reel.check_reel_postable(tmp_path / "scratch")["postable"] is False
 
 
 def test_main_check_on_short_reel(tmp_path):

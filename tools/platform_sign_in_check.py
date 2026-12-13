@@ -8,19 +8,23 @@ and does not change the existing browser session.
 
 Refuses to run (reason worker_active) while the release worker is active:
 the same runtime.running field preflight/status reports as workerRunning, plus
-the AzureInkbladeReleaseWorker scheduled task state. Errors in that check fail
-closed (also reason worker_active) and no tab is opened.
+the AzureInkbladeReleaseWorker scheduled task state. If the status endpoint
+errors or times out, a read-only release_automation_jobs check stands in for it;
+any error in that fallback or the task check fails closed (worker_active) and no
+tab is opened.
 """
 from __future__ import annotations
 
 import argparse
 import subprocess
 import json
+import sqlite3
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 from typing import Any, Callable, Mapping
 from urllib.parse import urlparse
 
@@ -158,32 +162,91 @@ def query_release_worker_task_state(*, run_fn: Callable[..., Any] | None = None)
     return parse_schtasks_status(getattr(done, "stdout", "") or "")
 
 
+RELEASE_DB_PATH = Path(__file__).resolve().parent.parent / "automation_state.db"
+DB_RECENT_START_SECONDS = 45 * 60
+
+
+def db_release_worker_activity(
+    db_path: Path | str | None = None,
+    *,
+    now: float | None = None,
+    recent_seconds: int = DB_RECENT_START_SECONDS,
+) -> bool:
+    """Read-only fallback: True when release_automation_jobs shows a job in flight.
+
+    A job is in flight when its status is running/retrying-in-progress, or it was
+    started within recent_seconds and has not completed. Raises if the DB cannot be read.
+    """
+    path = Path(db_path) if db_path is not None else RELEASE_DB_PATH
+    if not path.exists():
+        raise FileNotFoundError(str(path))
+    uri = "file:" + urllib.parse.quote(str(path).replace("\\", "/")) + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5)
+    try:
+        rows = conn.execute(
+            "select status, started_at, completed_at from release_automation_jobs "
+            "where status = 'running' or (started_at <> '' and started_at is not null "
+            "and (completed_at = '' or completed_at is null))"
+        ).fetchall()
+    finally:
+        conn.close()
+    current = time.time() if now is None else now
+    for status, started_at, _completed in rows:
+        if str(status or "") == "running":
+            return True
+        try:
+            started = time.mktime(time.strptime(str(started_at)[:19], "%Y-%m-%d %H:%M:%S"))
+        except (TypeError, ValueError):
+            continue
+        if 0 <= current - started <= recent_seconds:
+            return True
+    return False
+
+
 def inspect_release_worker(
     *,
     status_fn: Callable[[], Mapping[str, Any]] | None = None,
     task_state_fn: Callable[[], str] | None = None,
+    db_activity_fn: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
-    """Report whether the release worker is active. Any check error fails closed as worker_active."""
+    """Report whether the release worker is active.
+
+    The primary signal is runtime.running from /api/release-automation-status. When that
+    endpoint errors or times out (it can hang on :8765 while no worker runs, which used to
+    surface as a false worker_active), fall back to the read-only release_automation_jobs
+    table: no in-flight job plus a non-Running scheduled task means idle. The fallback is
+    recorded in workerCheckError (prefix status_fallback:) so callers that require a clean
+    status check, such as the Chrome close policy, still refuse. Any fallback error, or a
+    task state read failure, fails closed as worker_active.
+    """
     info: dict[str, Any] = {
         "reason": "",
         "workerRunning": False,
         "taskState": "",
         "workerCheckError": "",
     }
+    status_error = ""
     try:
         status = (status_fn or fetch_release_automation_status)()
         info["workerRunning"] = release_worker_running_from_status(status)
-    except Exception as exc:  # fail closed
-        info["reason"] = REASON_WORKER_ACTIVE
-        info["workerCheckError"] = f"status:{type(exc).__name__}:{str(exc)[:200]}"
-        return info
+    except Exception as exc:
+        status_error = f"status:{type(exc).__name__}:{str(exc)[:200]}"
     try:
         state = (task_state_fn or query_release_worker_task_state)()
         info["taskState"] = str(state or "")
     except Exception as exc:  # fail closed
         info["reason"] = REASON_WORKER_ACTIVE
-        info["workerCheckError"] = f"task:{type(exc).__name__}:{str(exc)[:200]}"
+        info["workerCheckError"] = (status_error + ";" if status_error else "") + f"task:{type(exc).__name__}:{str(exc)[:200]}"
         return info
+    if status_error:
+        try:
+            db_active = bool((db_activity_fn or db_release_worker_activity)())
+        except Exception as exc:  # fail closed
+            info["reason"] = REASON_WORKER_ACTIVE
+            info["workerCheckError"] = f"{status_error};db:{type(exc).__name__}:{str(exc)[:200]}"
+            return info
+        info["workerRunning"] = db_active
+        info["workerCheckError"] = f"status_fallback:{status_error};db_active={db_active}"
     if info["workerRunning"] or task_state_is_running(info["taskState"]):
         info["reason"] = REASON_WORKER_ACTIVE
     return info
@@ -306,9 +369,10 @@ def run_sign_in_check(
     status_fn: Callable[[], Mapping[str, Any]] | None = None,
     task_state_fn: Callable[[], str] | None = None,
     inspect_fn: Callable[[], Mapping[str, Any]] | None = None,
+    db_activity_fn: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     probe = inspect_fn() if inspect_fn is not None else inspect_release_worker(
-        status_fn=status_fn, task_state_fn=task_state_fn,
+        status_fn=status_fn, task_state_fn=task_state_fn, db_activity_fn=db_activity_fn,
     )
     if probe.get("reason") == REASON_WORKER_ACTIVE:
         return _worker_active_result(probe)

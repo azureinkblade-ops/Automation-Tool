@@ -826,6 +826,19 @@ def find_reel_result(reel_dir: Path) -> Path | None:
     return None
 
 
+def reel_source_novel(src: Mapping[str, Any]) -> str:
+    """Novel code (EN/HP/HA/SF) from a reel source's item_id prefix; empty if not derivable.
+
+    Labels and the free-form novel field are ignored so a mislabelled source cannot
+    satisfy the all-four-novels requirement.
+    """
+    item_id = str(src.get("item_id") or src.get("item") or "").strip()
+    if "-" not in item_id:
+        return ""
+    prefix = item_id.split("-", 1)[0].upper()
+    return prefix if prefix in REQUIRED_REEL_NOVELS else ""
+
+
 def check_reel_postable(reel_dir: str | Path) -> dict[str, Any]:
     """Re-check a built reel against the rejected list and the current item review state.
 
@@ -875,10 +888,8 @@ def check_reel_postable(reel_dir: str | Path) -> dict[str, Any]:
     present_novels = set()
     for src in sources:
         if isinstance(src, dict):
-            novel = str(src.get("novel") or "").strip().upper()
-            item_id = str(src.get("item_id") or src.get("item") or "")
-            if not novel and "-" in item_id:
-                novel = item_id.split("-", 1)[0].upper()
+            # The novel comes from the item id (e.g. "EN-tiktok"), never from a free-text label.
+            novel = reel_source_novel(src)
             if novel:
                 present_novels.add(novel)
     missing_novels = [n for n in REQUIRED_REEL_NOVELS if n not in present_novels]
@@ -902,9 +913,10 @@ def check_reel_postable(reel_dir: str | Path) -> dict[str, Any]:
         if not src_pack.is_dir():
             entry["reasons"].append(f"PACK_MISSING:{src_pack}")
         elif item_id and sha:
-            check = validate_pack(src_pack)
-            status = (check.get("itemStatus") or {}).get(item_id) or {}
-            if item_id not in (check.get("postableItems") or postable_items(src_pack)):
+            # Approval-gated: postable_items() alone decides (no ungated validate_pack fallback).
+            approved_postable = set(postable_items(src_pack) or [])
+            if item_id not in approved_postable:
+                status = (validate_pack(src_pack).get("itemStatus") or {}).get(item_id) or {}
                 entry["reasons"].extend(status.get("reasons") or ["ITEM_NOT_POSTABLE"])
             # the live clip must still be the SHA this reel was built from
             from tools.daily_pack_build import _manifest_media, _read_json, clip_rels
@@ -918,9 +930,6 @@ def check_reel_postable(reel_dir: str | Path) -> dict[str, Any]:
                 live_shas.append(live)
                 if live and is_rejected_clip_sha(live):
                     entry["reasons"].append(f"REJECTED_CLIP_SHA:{item_id}:{rel}:{rejected_clip_reason(live)}")
-            # Every clip of the item must be postable (not only the first / the recorded SHA).
-            if item_id not in (check.get("postableItems") or postable_items(src_pack)):
-                pass  # reasons already copied from itemStatus above
             if not live_shas or sha not in live_shas:
                 entry["reasons"].append(
                     f"REEL_SOURCE_SHA_MISMATCH:{item_id}:recorded={sha or 'EMPTY'}:live={','.join(live_shas) or 'EMPTY'}"

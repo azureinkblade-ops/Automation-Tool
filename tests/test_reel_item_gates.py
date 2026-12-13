@@ -215,3 +215,71 @@ def test_collect_records_clip_sha_for_reel_result(tmp_path):
     assert [it["item_id"] for it in inputs["items"]] == ["EN-tiktok", "HP-tiktok", "HA-tiktok", "SF-tiktok"]
     for it in inputs["items"]:
         assert it["clip_sha256"] == sha(it["clip"]) and len(it["clip_sha256"]) == 64
+
+
+
+def _write_reel_result(tmp_path, pack, sources):
+    work = tmp_path / "scratch" / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    mp4 = tmp_path / "scratch" / "reel-2026-12-07.mp4"
+    mp4.write_bytes(b"reel-bytes")
+    (work / "reel-result.json").write_text(json.dumps({
+        "ok": True, "date": "2026-12-07", "pack": str(pack), "out": str(mp4),
+        "reel_sha256": sha(mp4), "sources": sources,
+    }))
+    return tmp_path / "scratch"
+
+
+def _sources(pack):
+    inputs = collect(pack)
+    return [{"item_id": it["item_id"], "date": "2026-12-07", "sha256": it["clip_sha256"],
+             "novel": it["novel"], "clip": str(it["clip"]), "pack": str(pack)} for it in inputs["items"]]
+
+
+def test_check_reel_postable_requires_approval_gate_not_validate_pack(tmp_path, monkeypatch):
+    pack = write_reel_pack(tmp_path / "2026-12-07", approve=True)
+    scratch = _write_reel_result(tmp_path, pack, _sources(pack))
+    assert reel.check_reel_postable(scratch)["postable"] is True
+    # validate_pack still reports every item postable, but the approval gate says none are.
+    monkeypatch.setattr(reel, "postable_items", lambda _pack: [])
+    gated = reel.check_reel_postable(scratch)
+    assert gated["postable"] is False
+    assert all(any(r for r in s["reasons"]) for s in gated["sources"])
+
+
+def test_check_reel_postable_ignores_validate_pack_postable_items(tmp_path, monkeypatch):
+    pack = write_reel_pack(tmp_path / "2026-12-07", approve=True)
+    scratch = _write_reel_result(tmp_path, pack, _sources(pack))
+    real_validate = reel.validate_pack
+    def validate_says_all_ok(p):
+        out = dict(real_validate(p))
+        out["postableItems"] = [f"{n}-tiktok" for n in ("EN", "HP", "HA", "SF")]
+        return out
+    monkeypatch.setattr(reel, "validate_pack", validate_says_all_ok)
+    monkeypatch.setattr(reel, "postable_items", lambda _pack: ["EN-tiktok", "HP-tiktok", "HA-tiktok"])
+    report = reel.check_reel_postable(scratch)
+    assert report["postable"] is False
+    sf = next(s for s in report["sources"] if s["item_id"] == "SF-tiktok")
+    assert sf["reasons"]
+
+
+def test_check_reel_postable_novel_comes_from_item_id_not_label(tmp_path):
+    pack = write_reel_pack(tmp_path / "2026-12-07", approve=True)
+    sources = _sources(pack)
+    # Every label claims EN; item ids still cover all four novels -> complete.
+    relabelled = [dict(s, novel="EN") for s in sources]
+    scratch = _write_reel_result(tmp_path, pack, relabelled)
+    assert not any(r.startswith(reel.REEL_SOURCES_INCOMPLETE) for r in reel.check_reel_postable(scratch)["reasons"])
+    # Drop SF by item id but keep an "SF" label on another source -> still incomplete.
+    no_sf = [s for s in sources if not s["item_id"].startswith("SF-")]
+    no_sf[0] = dict(no_sf[0], novel="SF")
+    scratch2 = _write_reel_result(tmp_path / "b", pack, no_sf)
+    report = reel.check_reel_postable(scratch2)
+    assert any(r.startswith(reel.REEL_SOURCES_INCOMPLETE) and "SF" in r for r in report["reasons"])
+
+
+def test_reel_source_novel_helper():
+    assert reel.reel_source_novel({"item_id": "hp-tiktok", "novel": "EN"}) == "HP"
+    assert reel.reel_source_novel({"item": "SF-reel"}) == "SF"
+    assert reel.reel_source_novel({"item_id": "XX-tiktok", "novel": "EN"}) == ""
+    assert reel.reel_source_novel({"novel": "EN"}) == ""

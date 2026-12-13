@@ -188,9 +188,11 @@ def test_run_fail_closed_when_status_check_errors():
     result = check.run_sign_in_check(
         available_fn=lambda: True, check_one_fn=fake_check,
         status_fn=status_fn, task_state_fn=task_state_fn,
+        db_activity_fn=lambda: (_ for _ in ()).throw(OSError("db unreadable")),
     )
     assert result["reason"] == "worker_active" and called["n"] == 0
     assert "status:" in result["workerCheckError"] and "ConnectionError" in result["workerCheckError"]
+    assert "db:OSError" in result["workerCheckError"]
 
 
 def test_run_fail_closed_when_task_state_check_errors():
@@ -214,3 +216,87 @@ def test_main_exits_nonzero_on_worker_active(capsys, monkeypatch):
     assert check.main([]) == 2
     captured = capsys.readouterr()
     assert '"reason": "worker_active"' in captured.out
+
+
+
+# --- status endpoint timeout must not be a false worker_active (2026-12-12 8:00 AM) ---
+
+def test_status_timeout_with_idle_db_and_ready_task_is_not_worker_active():
+    def status_fn():
+        raise TimeoutError("timed out")
+    probe = check.inspect_release_worker(
+        status_fn=status_fn, task_state_fn=lambda: "Ready", db_activity_fn=lambda: False,
+    )
+    assert probe["reason"] == ""
+    assert probe["workerRunning"] is False
+    assert probe["workerCheckError"].startswith("status_fallback:status:TimeoutError")
+
+
+def test_status_timeout_with_db_job_in_flight_is_worker_active():
+    def status_fn():
+        raise TimeoutError("timed out")
+    probe = check.inspect_release_worker(
+        status_fn=status_fn, task_state_fn=lambda: "Ready", db_activity_fn=lambda: True,
+    )
+    assert probe["reason"] == "worker_active" and probe["workerRunning"] is True
+
+
+def test_status_timeout_with_running_task_is_worker_active():
+    def status_fn():
+        raise TimeoutError("timed out")
+    probe = check.inspect_release_worker(
+        status_fn=status_fn, task_state_fn=lambda: "Running", db_activity_fn=lambda: False,
+    )
+    assert probe["reason"] == "worker_active"
+
+
+def test_run_sign_in_check_proceeds_when_status_times_out_but_worker_idle():
+    seen = []
+    def status_fn():
+        raise TimeoutError("timed out")
+    def one(target):
+        seen.append(target["id"])
+        return {"id": target["id"], "signedIn": True, "finalUrl": target["url"]}
+    result = check.run_sign_in_check(
+        available_fn=lambda: True, check_one_fn=one, status_fn=status_fn,
+        task_state_fn=lambda: "Ready", db_activity_fn=lambda: False,
+    )
+    assert result.get("reason") != "worker_active"
+    assert seen == ["patreon", "royalroad"]
+
+
+def _make_jobs_db(path, rows):
+    import sqlite3
+    conn = sqlite3.connect(path)
+    conn.execute("create table release_automation_jobs (job_key text, status text, started_at text, completed_at text)")
+    conn.executemany("insert into release_automation_jobs values (?,?,?,?)", rows)
+    conn.commit(); conn.close()
+
+
+def test_db_activity_idle_when_only_completed_or_old_jobs(tmp_path):
+    import time
+    db = tmp_path / "automation_state.db"
+    now = time.mktime(time.strptime("2026-12-12 08:00:00", "%Y-%m-%d %H:%M:%S"))
+    _make_jobs_db(db, [
+        ("a", "verified", "2026-12-12 07:50:00", "2026-12-12 07:51:00"),
+        ("b", "pending", "", ""),
+        ("c", "blocked", "2026-12-09 14:15:00", ""),
+    ])
+    assert check.db_release_worker_activity(db, now=now) is False
+
+
+def test_db_activity_true_for_running_or_recent_unfinished(tmp_path):
+    import time
+    now = time.mktime(time.strptime("2026-12-12 08:00:00", "%Y-%m-%d %H:%M:%S"))
+    db1 = tmp_path / "one.db"
+    _make_jobs_db(db1, [("a", "running", "2026-12-12 06:00:00", "")])
+    assert check.db_release_worker_activity(db1, now=now) is True
+    db2 = tmp_path / "two.db"
+    _make_jobs_db(db2, [("b", "retrying", "2026-12-12 07:40:00", "")])
+    assert check.db_release_worker_activity(db2, now=now) is True
+
+
+def test_db_activity_missing_db_raises(tmp_path):
+    import pytest
+    with pytest.raises(FileNotFoundError):
+        check.db_release_worker_activity(tmp_path / "nope.db")
