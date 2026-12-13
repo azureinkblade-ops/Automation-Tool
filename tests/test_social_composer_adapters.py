@@ -1,14 +1,85 @@
 from __future__ import annotations
 
+import pytest
+
 from tools import social_composer_adapters as sca
 
 
+class FakeKeyboard:
+    def __init__(self, page):
+        self.page = page
+
+    def insert_text(self, text):
+        self.page.log.append(("insert_text", text))
+
+    def press(self, key):
+        self.page.log.append(("key", key))
+        if key == "Escape" and self.page.meta is not None:
+            self.page.meta["expanded"] = False
+
+
 class FakeLocator:
-    def __init__(self, page, sel):
-        self.page, self.sel = page, sel
+    def __init__(self, page, sel, kind="generic", index=None):
+        self.page, self.sel, self.kind, self.index = page, sel, kind, index
         self.first = self
 
+    # --- collection helpers -------------------------------------------------
+    def _options(self):
+        return self.page.meta["options"] if self.page.meta is not None else []
+
+    def count(self):
+        if self.kind == "combo":
+            return self.page.meta.get("combos", 1) if self.page.meta is not None else 0
+        if self.kind == "options":
+            return len(self._options())
+        if self.kind == "badge":
+            opt = self._options()[self.index]
+            return 1 if opt["platform"] == self.sel else 0
+        return 1
+
+    def nth(self, i):
+        return FakeLocator(self.page, self.sel, "option", i)
+
+    def locator(self, sel):
+        if self.kind == "option":
+            for plat, badge in sca.META_PLATFORM_BADGE.items():
+                if sel == badge:
+                    return FakeLocator(self.page, plat, "badge", self.index)
+        return FakeLocator(self.page, sel)
+
+    def get_attribute(self, name, timeout=None):
+        if self.kind == "combo" and name == "aria-expanded":
+            return "true" if self.page.meta["expanded"] else "false"
+        if self.kind == "option" and name == "aria-selected":
+            opt = self._options()[self.index]
+            if opt.get("unreadable"):
+                return None
+            return "true" if opt["selected"] else "false"
+        if self.sel == self.page.caption_sel and name == "contenteditable":
+            return "true" if self.page.contenteditable else None
+        return None
+
+    def inner_text(self, timeout=None):
+        if self.kind == "option":
+            opt = self._options()[self.index]
+            return opt["name"] + ("\nPublic group - 341 members" if opt.get("group") else "")
+        return ""
+
+    def wait_for(self, state=None, timeout=None):
+        return None
+
+    # --- actions ------------------------------------------------------------
     def click(self, timeout=None):
+        if self.kind == "combo":
+            self.page.log.append(("click", "post_to_combobox"))
+            self.page.meta["expanded"] = not self.page.meta["expanded"]
+            return
+        if self.kind == "option":
+            opt = self._options()[self.index]
+            self.page.log.append(("toggle", opt["name"]))
+            if not opt.get("stuck"):
+                opt["selected"] = not opt["selected"]
+            return
         self.page.log.append(("click", self.sel))
         if self.sel in self.page.fail_on:
             raise TimeoutError("selector not found: " + self.sel)
@@ -17,6 +88,8 @@ class FakeLocator:
 
     def fill(self, text, timeout=None):
         self.page.log.append(("fill", self.sel, text))
+        if self.page.fill_raises and self.sel == self.page.caption_sel:
+            raise RuntimeError("Element is not an <input>, <textarea> or [contenteditable] element")
 
     def set_input_files(self, path, timeout=None):
         self.page.log.append(("upload", self.sel, path))
@@ -24,8 +97,21 @@ class FakeLocator:
             raise TimeoutError("no file input")
 
 
+def default_meta():
+    return {
+        "expanded": False,
+        "combos": 1,
+        "options": [
+            {"name": "Azure Inkblade Stories", "platform": "facebook", "selected": True},
+            {"name": "azureinkblade", "platform": "instagram", "selected": True},
+            {"name": "Some Group", "platform": "facebook", "selected": False, "group": True},
+        ],
+    }
+
+
 class FakePage:
-    def __init__(self, landing_url, publish_sel="", after_publish_url="", fail_on=()):
+    def __init__(self, landing_url, publish_sel="", after_publish_url="", fail_on=(), meta=None,
+                 caption_sel="", fill_raises=False, contenteditable=True, confirm_url_override=None):
         self.url = ""
         self.landing_url = landing_url
         self.publish_sel = publish_sel
@@ -33,15 +119,29 @@ class FakePage:
         self.fail_on = set(fail_on)
         self.log = []
         self.closed = False
+        self.meta = meta
+        self.caption_sel = caption_sel
+        self.fill_raises = fill_raises
+        self.contenteditable = contenteditable
+        self.confirm_url_override = confirm_url_override
+        self.keyboard = FakeKeyboard(self)
 
     def goto(self, url, **kw):
         self.log.append(("goto", url))
         self.url = self.landing_url or url
 
     def locator(self, sel):
+        if self.meta is not None and sel == sca.META_POST_TO_COMBOBOX:
+            return FakeLocator(self, sel, "combo")
+        if self.meta is not None and sel == sca.META_DESTINATION_OPTIONS:
+            loc = FakeLocator(self, sel, "options")
+            loc.first = FakeLocator(self, sel, "option", 0)
+            return loc
         return FakeLocator(self, sel)
 
     def wait_for_url(self, pred, timeout=None):
+        if self.confirm_url_override is not None:
+            self.url = self.confirm_url_override
         if not pred(self.url):
             raise TimeoutError("no post url")
 
@@ -66,6 +166,18 @@ def clicked(page, sel):
     return ("click", sel) in page.log
 
 
+def meta_page(platform, meta=None, **kw):
+    sel = sca.SELECTORS[platform]
+    return FakePage("", publish_sel=sel.publish, meta=default_meta() if meta is None else meta,
+                    caption_sel=sel.caption, **kw)
+
+
+def selected_names(page):
+    return [o["name"] for o in page.meta["options"] if o["selected"]]
+
+
+# ---------------------------------------------------------------- existing behaviour
+
 def test_gates_require_cli_config_verified_and_x_flag():
     assert sca.live_allowed("tiktok", LIVE_CFG, False) == (False, "NOT_LIVE_CLI")
     assert sca.live_allowed("tiktok", {**LIVE_CFG, "live_enabled": False}, True) == (False, "LIVE_DISABLED_IN_CONFIG")
@@ -77,7 +189,7 @@ def test_gates_require_cli_config_verified_and_x_flag():
 def test_default_config_never_clicks_publish():
     for platform in ("tiktok", "facebook", "instagram", "x"):
         sel = sca.SELECTORS[platform]
-        page = FakePage("", publish_sel=sel.publish)
+        page = FakePage("", publish_sel=sel.publish, meta=default_meta() if platform in sca.META_PLATFORMS else None)
         ctx = FakeContext(page)
         out = sca.run_adapter(platform, ctx, "C:/m.mp4", "cap", config={"live_enabled": False}, cli_live=True)
         assert out["staged"] is True and out["posted"] is False
@@ -105,7 +217,7 @@ def test_live_post_captures_confirmation_url():
 
 def test_meta_clicks_add_media_before_upload():
     sel = sca.SELECTORS["facebook"]
-    page = FakePage("", publish_sel=sel.publish)
+    page = meta_page("facebook")
     sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c", config={})
     kinds = [e[0] + ":" + e[1] for e in page.log if e[0] in ("click", "upload")]
     assert kinds.index("click:" + sel.add_media) < kinds.index("upload:" + sel.file_input)
@@ -136,3 +248,242 @@ def test_unknown_platform_opens_nothing():
     ctx = FakeContext(FakePage(""))
     assert sca.run_adapter("myspace", ctx, "m", "c", config=LIVE_CFG)["reason"] == "UNKNOWN_PLATFORM"
     assert ctx.opened == 0
+
+
+# ---------------------------------------------------------------- 1. post-URL confirmation
+
+def test_facebook_markers_do_not_include_bare_site_root():
+    assert "facebook.com/" not in sca.POST_URL_MARKERS["facebook"]
+    assert "/latest/posts/published_posts" in sca.POST_URL_MARKERS["facebook"]
+
+
+@pytest.mark.parametrize("url", [
+    "https://business.facebook.com/latest/composer",
+    "https://business.facebook.com/latest/composer/",
+    "https://business.facebook.com/latest/composer?asset_id=123",
+    "https://www.facebook.com/",
+    "https://business.facebook.com/latest/composer/posts/",
+])
+def test_facebook_composer_url_never_confirms_posted(url):
+    assert sca.is_published_url("facebook", url) is False
+
+
+@pytest.mark.parametrize("url", [
+    "https://business.facebook.com/latest/posts/published_posts",
+    "https://business.facebook.com/latest/posts/published_posts/?business_id=1",
+    "https://www.facebook.com/azureinkbladestories/posts/123456",
+    "https://www.facebook.com/reel/987654",
+    "https://www.facebook.com/permalink.php?story_fbid=1&id=2",
+])
+def test_facebook_published_urls_confirm(url):
+    assert sca.is_published_url("facebook", url) is True
+
+
+@pytest.mark.parametrize("platform,url", [
+    ("instagram", "https://business.facebook.com/latest/composer"),
+    ("x", "https://x.com/compose/post"),
+    ("tiktok", "https://www.tiktok.com/tiktokstudio/upload"),
+])
+def test_other_composer_urls_never_confirm(platform, url):
+    assert sca.is_published_url(platform, url) is False
+
+
+def test_facebook_live_staying_on_composer_is_not_posted():
+    sel = sca.SELECTORS["facebook"]
+    page = meta_page("facebook", after_publish_url="https://business.facebook.com/latest/composer")
+    out = sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c", config=LIVE_CFG, cli_live=True)
+    assert clicked(page, sel.publish)
+    assert out["posted"] is False and out["reason"].startswith("ERROR:TimeoutError") and page.closed
+
+
+def test_facebook_live_published_posts_url_confirms():
+    page = meta_page("facebook", after_publish_url="https://business.facebook.com/latest/posts/published_posts")
+    out = sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c", config=LIVE_CFG, cli_live=True)
+    assert out["posted"] is True and out["postUrl"].endswith("/latest/posts/published_posts")
+
+
+def test_confirmation_rechecks_final_url():
+    # wait_for_url matched, but the page ended back on the composer: must not count as posted.
+    page = meta_page("facebook", after_publish_url="https://business.facebook.com/latest/posts/published_posts",
+                     confirm_url_override="https://business.facebook.com/latest/composer")
+    orig = page.wait_for_url
+
+    def wait_then_bounce(pred, timeout=None):
+        assert pred("https://business.facebook.com/latest/posts/published_posts")
+        page.url = "https://business.facebook.com/latest/composer"
+    page.wait_for_url = wait_then_bounce
+    out = sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c", config=LIVE_CFG, cli_live=True)
+    page.wait_for_url = orig
+    assert out["posted"] is False and out["reason"] == "CONFIRMATION_URL_NOT_PUBLISHED"
+
+
+# ---------------------------------------------------------------- 2. Meta destination selection
+
+def test_facebook_only_destination_selected_and_published():
+    sel = sca.SELECTORS["facebook"]
+    page = meta_page("facebook", after_publish_url="https://business.facebook.com/latest/posts/published_posts")
+    out = sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c", config=LIVE_CFG, cli_live=True)
+    assert out["posted"] is True
+    assert selected_names(page) == ["Azure Inkblade Stories"]
+    assert ("toggle", "azureinkblade") in page.log
+    assert "destination_facebook" in out["steps"] and "destination_reverified" in out["steps"]
+    assert out["steps"].index("destination_facebook") < out["steps"].index("upload")
+    assert clicked(page, sel.publish)
+
+
+def test_instagram_only_destination_selected_and_published():
+    page = meta_page("instagram", after_publish_url="https://business.facebook.com/latest/posts/published_posts")
+    out = sca.run_adapter("instagram", FakeContext(page), "m.mp4", "c", config=LIVE_CFG, cli_live=True)
+    assert out["posted"] is True
+    assert selected_names(page) == ["azureinkblade"]
+    assert ("toggle", "Azure Inkblade Stories") in page.log
+    assert "destination_instagram" in out["steps"]
+
+
+def test_staging_meta_also_narrows_destination_without_publishing():
+    sel = sca.SELECTORS["instagram"]
+    page = meta_page("instagram")
+    out = sca.run_adapter("instagram", FakeContext(page), "m.mp4", "c", config={"live_enabled": False}, cli_live=True)
+    assert out["staged"] is True and out["posted"] is False
+    assert selected_names(page) == ["azureinkblade"]
+    assert not clicked(page, sel.publish)
+
+
+def test_selected_facebook_group_is_unchecked():
+    meta = default_meta()
+    meta["options"][2]["selected"] = True
+    page = meta_page("facebook", meta=meta)
+    out = sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c", config={})
+    assert out["staged"] is True
+    assert selected_names(page) == ["Azure Inkblade Stories"]
+
+
+def test_target_initially_unselected_gets_checked():
+    meta = default_meta()
+    meta["options"][1]["selected"] = False
+    page = meta_page("instagram", meta=meta)
+    sca.run_adapter("instagram", FakeContext(page), "m.mp4", "c", config={})
+    assert selected_names(page) == ["azureinkblade"]
+
+
+def _assert_destination_failed(page, out, platform):
+    sel = sca.SELECTORS[platform]
+    assert out["staged"] is False and out["posted"] is False
+    assert out["reason"].startswith("DESTINATION_FAILED:"), out["reason"]
+    assert not clicked(page, sel.publish)
+    assert not any(e[0] == "upload" for e in page.log)
+    assert page.closed
+
+
+def test_fail_closed_when_destination_toggles_missing():
+    meta = default_meta()
+    meta["options"] = []
+    page = meta_page("facebook", meta=meta)
+    out = sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c", config=LIVE_CFG, cli_live=True, timeout_ms=0)
+    _assert_destination_failed(page, out, "facebook")
+    assert "META_DESTINATION_TOGGLES_MISSING" in out["reason"]
+
+
+def test_fail_closed_when_post_to_combobox_not_unique():
+    meta = default_meta()
+    meta["combos"] = 0
+    page = meta_page("instagram", meta=meta)
+    out = sca.run_adapter("instagram", FakeContext(page), "m.mp4", "c", config=LIVE_CFG, cli_live=True)
+    _assert_destination_failed(page, out, "instagram")
+    assert "META_DESTINATION_COMBOBOX_NOT_UNIQUE" in out["reason"]
+
+
+def test_fail_closed_when_other_platform_cannot_be_unchecked():
+    meta = default_meta()
+    meta["options"][1]["stuck"] = True  # Instagram stays selected after click
+    page = meta_page("facebook", meta=meta)
+    out = sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c", config=LIVE_CFG, cli_live=True)
+    _assert_destination_failed(page, out, "facebook")
+    assert "META_DESTINATION_OTHER_STILL_SELECTED" in out["reason"]
+
+
+def test_fail_closed_when_target_cannot_be_checked():
+    meta = default_meta()
+    meta["options"][1]["selected"] = False
+    meta["options"][1]["stuck"] = True
+    page = meta_page("instagram", meta=meta)
+    out = sca.run_adapter("instagram", FakeContext(page), "m.mp4", "c", config=LIVE_CFG, cli_live=True)
+    _assert_destination_failed(page, out, "instagram")
+    assert "META_DESTINATION_TARGET_NOT_SELECTED" in out["reason"]
+
+
+def test_fail_closed_when_target_platform_option_ambiguous():
+    meta = default_meta()
+    meta["options"].append({"name": "Second Page", "platform": "facebook", "selected": False})
+    page = meta_page("facebook", meta=meta)
+    out = sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c", config=LIVE_CFG, cli_live=True)
+    _assert_destination_failed(page, out, "facebook")
+    assert "META_DESTINATION_TARGET_NOT_UNIQUE" in out["reason"]
+
+
+def test_fail_closed_when_other_platform_option_missing():
+    meta = default_meta()
+    meta["options"] = [meta["options"][0]]
+    page = meta_page("facebook", meta=meta)
+    out = sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c", config=LIVE_CFG, cli_live=True)
+    _assert_destination_failed(page, out, "facebook")
+    assert "META_DESTINATION_OTHER_PLATFORM_MISSING" in out["reason"]
+
+
+def test_fail_closed_when_destination_changes_before_publish():
+    sel = sca.SELECTORS["facebook"]
+    page = meta_page("facebook", after_publish_url="https://business.facebook.com/latest/posts/published_posts")
+    orig_upload = FakeLocator.set_input_files
+
+    def upload_and_reselect_instagram(self, path, timeout=None):
+        orig_upload(self, path, timeout)
+        for o in page.meta["options"]:
+            if o["platform"] == "instagram":
+                o["selected"] = True
+                o["stuck"] = True
+    FakeLocator.set_input_files = upload_and_reselect_instagram
+    try:
+        out = sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c", config=LIVE_CFG, cli_live=True)
+    finally:
+        FakeLocator.set_input_files = orig_upload
+    assert out["staged"] is False and out["posted"] is False
+    assert out["reason"].startswith("DESTINATION_FAILED:")
+    assert not clicked(page, sel.publish) and page.closed
+
+
+def test_non_meta_platforms_skip_destination_step():
+    for platform in ("tiktok", "x"):
+        page = FakePage("")
+        out = sca.run_adapter(platform, FakeContext(page), "m.mp4", "c", config={})
+        assert not any(s.startswith("destination") for s in out["steps"])
+
+
+# ---------------------------------------------------------------- 3. contenteditable caption fallback
+
+def test_caption_fill_failure_falls_back_to_insert_text_on_contenteditable():
+    sel = sca.SELECTORS["facebook"]
+    page = meta_page("facebook", fill_raises=True, contenteditable=True)
+    out = sca.run_adapter("facebook", FakeContext(page), "m.mp4", "hello world", config={})
+    assert out["staged"] is True and out["reason"] == "NOT_LIVE_CLI"
+    assert ("fill", sel.caption, "hello world") in page.log
+    assert ("insert_text", "hello world") in page.log
+    assert "caption_insert_text" in out["steps"]
+    fill_i = page.log.index(("fill", sel.caption, "hello world"))
+    ins_i = page.log.index(("insert_text", "hello world"))
+    assert ("click", sel.caption) in page.log[fill_i:ins_i]
+
+
+def test_caption_fill_failure_on_non_contenteditable_is_an_error():
+    sel = sca.SELECTORS["x"]
+    page = FakePage("", caption_sel=sel.caption, fill_raises=True, contenteditable=False)
+    out = sca.run_adapter("x", FakeContext(page), "m.mp4", "hi", config=LIVE_CFG, cli_live=True)
+    assert out["staged"] is False and out["reason"].startswith("ERROR:RuntimeError")
+    assert not any(e[0] == "insert_text" for e in page.log)
+    assert not clicked(page, sel.publish) and page.closed
+
+
+def test_caption_fill_success_does_not_type():
+    page = meta_page("facebook")
+    out = sca.run_adapter("facebook", FakeContext(page), "m.mp4", "c", config={})
+    assert "caption" in out["steps"]
+    assert not any(e[0] == "insert_text" for e in page.log)
