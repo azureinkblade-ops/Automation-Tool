@@ -2741,7 +2741,15 @@ def live_release_job_dates(root: Path) -> dict[tuple[str, int, str], str]:
     return out
 
 
-def list_release_jobs(root: Path, statuses: list[str] | None = None, limit: int = 500) -> list[dict[str, Any]]:
+# Heavy payload keys that status/summary readers never use. "completion" is written once when a job is
+# verified (the full release-ledger completion record, ~275 KB per row) and is only ever read back directly.
+SLIM_RELEASE_PAYLOAD_DROP_KEY = "$.completion"
+
+
+def list_release_jobs(root: Path, statuses: list[str] | None = None, limit: int = 500, *,
+                      slim: bool = False) -> list[dict[str, Any]]:
+    """Release jobs, oldest-first by tier. slim=True drops payload["completion"] in SQL (json_remove), so the
+    status endpoint no longer reads, parses and serialises ~130 MB of verified-job completion records."""
     init_db(root)
     normalized = [str(item or "").strip().lower() for item in (statuses or []) if str(item or "").strip().lower() in RELEASE_JOB_STATUSES]
     params: list[Any] = []
@@ -2750,23 +2758,36 @@ def list_release_jobs(root: Path, statuses: list[str] | None = None, limit: int 
         where = f"WHERE status IN ({','.join('?' for _ in normalized)})"
         params.extend(normalized)
     params.append(max(1, min(5000, int(limit or 500))))
+    def _query(conn: sqlite3.Connection, use_slim: bool) -> list[sqlite3.Row]:
+        payload_col = (
+            "CASE WHEN json_valid(payload_json) THEN json_remove(payload_json, ?) ELSE payload_json END AS payload_slim"
+            if use_slim else "payload_json AS payload_slim"
+        )
+        args = ([SLIM_RELEASE_PAYLOAD_DROP_KEY] if use_slim else []) + params
+        return conn.execute(
+            f"""
+            SELECT *, {payload_col} FROM release_automation_jobs
+            {where}
+            ORDER BY CASE stage WHEN 'inner_disciple' THEN 0 WHEN 'path_initiate' THEN 1 ELSE 2 END,
+                scheduled_for, novel_abbr, chapter_number
+            LIMIT ?
+            """,
+            args,
+        ).fetchall()
+
     with _LOCK:
         with connect(root) as conn:
-            rows = conn.execute(
-                f"""
-                SELECT * FROM release_automation_jobs
-                {where}
-                ORDER BY CASE stage WHEN 'inner_disciple' THEN 0 WHEN 'path_initiate' THEN 1 ELSE 2 END,
-                    scheduled_for, novel_abbr, chapter_number
-                LIMIT ?
-                """,
-                params,
-            ).fetchall()
-    return [_release_job_row(row) for row in rows]
+            try:
+                rows = _query(conn, slim)
+            except sqlite3.OperationalError:
+                if not slim:
+                    raise
+                rows = _query(conn, False)  # SQLite without JSON1: fall back to the full payload
+    return [_release_job_row(row, "payload_slim") for row in rows]
 
 
-def _release_job_row(row: sqlite3.Row) -> dict[str, Any]:
-    payload = loads_json(row["payload_json"]) or {}
+def _release_job_row(row: sqlite3.Row, payload_column: str = "payload_json") -> dict[str, Any]:
+    payload = loads_json(row[payload_column]) or {}
     payload.update({
         "jobId": row["job_id"], "jobKey": row["job_key"], "releasePlanId": row["release_plan_id"] or "",
         "abbr": row["novel_abbr"], "chapter": int(row["chapter_number"]), "stage": row["stage"],

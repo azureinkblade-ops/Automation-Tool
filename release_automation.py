@@ -307,7 +307,8 @@ def build_release_automation_backlog(*, include_prepared: bool = False, collabor
 
 
 def release_automation_status(*, collaborators: dict[str, Any] | None = None) -> dict[str, Any]:
-    jobs = automation_db.list_release_jobs(ROOT, limit=5000)
+    # slim: skip payload["completion"] (~275 KB per verified job); the status JSON was ~17 MB and took 9-120 s.
+    jobs = automation_db.list_release_jobs(ROOT, limit=5000, slim=True)
     counts: dict[str, int] = {}
     for job in jobs:
         status = str(job.get("status") or "unknown")
