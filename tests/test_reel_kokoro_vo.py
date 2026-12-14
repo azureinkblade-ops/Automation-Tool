@@ -89,7 +89,8 @@ def test_default_script_uses_canonical_card_titles_and_two_beats():
     text = {s["label"]: s["text"] for s in segs}
     assert text["HP_beat1"].startswith("The Hundredfold Path. Chapter 139.")
     assert text["HA_beat1"].startswith("Heavenly Ascension System. Chapter 84.")
-    assert text["SF_beat2"] == "Step past the threshold. Only the tempered survive."
+    assert text["SF_beat2"] == "Past the threshold, just the tempered survive."
+    assert "sects" not in " ".join(text.values())
     assert text["outro"].endswith("Link in bio.")
 
 
@@ -420,3 +421,182 @@ def test_cli_vo_strict_missing_model_exits_nonzero(monkeypatch, tmp_path, capsys
                     "--vo-kokoro", "--vo-strict", "--vo-model-dir", str(tmp_path / "missing")])
     assert rc == reel.EXIT_FAILED
     assert "VO_UNAVAILABLE" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- Social script fixes + promo-only sect lexicon
+
+def test_social_script_line_fixes():
+    text = {s["label"]: s["text"] for s in vo.build_vo_script(ORDER, CHAPTERS, TITLES)}
+    assert text["SF_beat2"] == "Past the threshold, just the tempered survive."
+    assert text["HA_beat2"].endswith("As the system awakens, the old hidden clans start to notice.")
+    assert "Only" not in text["SF_beat2"]
+
+
+def test_base_lexicon_leaves_sect_unchanged_and_promo_lexicon_rewrites_it():
+    # "sect" is canon vocabulary in Eternal Nexus: the shared base lexicon must not rename it.
+    assert vo.apply_lexicon("The sect leader bows.") == "The sect leader bows."
+    assert vo.apply_lexicon("old hidden sects") == "old hidden sects"
+    assert not any("sect" in pattern for pattern, _ in vo.PRONUNCIATION_LEXICON)
+    # The rotating-reel promo path rewrites sects/sect, whole-word and case-aware.
+    assert vo.apply_promo_lexicon("the old hidden sects start to notice") == "the old hidden clans start to notice"
+    assert vo.apply_promo_lexicon("The Sect Leader and SECTS") == "The Clan Leader and CLANS"
+    assert vo.apply_promo_lexicon("sectarian dissection sectsfoo") == "sectarian dissection sectsfoo"
+    # Promo path still applies the shared base lexicon.
+    assert vo.apply_promo_lexicon("fading qi, sect") == "fading chee, clan"
+
+
+def test_render_voiceover_uses_promo_lexicon_for_custom_script(tmp_path):
+    script = tmp_path / "script.json"
+    script.write_text(json.dumps({"EN": {"beat2": "The sect leader gathers the sects."}}), encoding="utf-8")
+    synth = ScriptedSynth()
+    vo.render_voiceover(tmp_path / "vo.wav", durs=PROD_DURS, xfade=0.5, order=ORDER, chapters=CHAPTERS,
+                        titles=TITLES, synth=synth, script=script)
+    spoken = " ".join(c[0] for c in synth.calls)
+    assert "The clan leader gathers the clans." in spoken
+    assert "sect" not in spoken.lower()
+
+
+# ---------------------------------------------------------------- --vo-speed None default vs explicit uniform
+
+def test_default_speed_uses_v2_per_segment_speeds(tmp_path):
+    synth = ScriptedSynth()
+    meta = vo.render_voiceover(tmp_path / "vo.wav", durs=PROD_DURS, xfade=0.5, order=ORDER, chapters=CHAPTERS,
+                               titles=TITLES, synth=synth)
+    got = [c[1] for c in synth.calls]
+    assert got[0] == 1.08 and got[-1] == 1.05 and set(got[1:-1]) == {1.04}
+    assert meta["vo_speed"] is None and meta["vo_speed_mode"] == "per_segment_v2"
+    eff = meta["vo_effective_speeds"]
+    assert eff["intro"] == 1.08 and eff["outro"] == 1.05 and eff["EN_beat1"] == 1.04 and eff["SF_beat2"] == 1.04
+
+
+@pytest.mark.parametrize("speed", [1.02, 1.1])
+def test_explicit_speed_including_1_02_is_uniform(tmp_path, speed):
+    synth = ScriptedSynth()
+    meta = vo.render_voiceover(tmp_path / "vo.wav", durs=PROD_DURS, xfade=0.5, order=ORDER, chapters=CHAPTERS,
+                               titles=TITLES, synth=synth, speed=speed)
+    assert {c[1] for c in synth.calls} == {speed}
+    assert meta["vo_speed"] == speed and meta["vo_speed_mode"] == "uniform"
+    assert set(meta["vo_effective_speeds"].values()) == {speed}
+    assert len(meta["vo_effective_speeds"]) == 10
+
+
+def test_build_reel_records_effective_speeds_for_explicit_1_02(monkeypatch, tmp_path):
+    seen = {}
+    pack = _stub_build(monkeypatch, tmp_path, seen)
+    synth = ScriptedSynth()
+    reel.build_reel(pack, tmp_path / "o" / "r.mp4", tmp_path / "o" / "w",
+                    vo_kokoro=True, vo_synth=synth, vo_speed=1.02)
+    stored = json.loads((tmp_path / "o" / "w" / "reel-result.json").read_text())
+    assert stored["vo_speed_mode"] == "uniform"
+    assert set(stored["vo_effective_speeds"].values()) == {1.02}
+    assert {c[1] for c in synth.calls} == {1.02}
+
+
+def test_cli_explicit_vo_speed_1_02_without_vo_kokoro_is_rejected(capsys):
+    with pytest.raises(SystemExit):
+        reel.main(["--pack", "p", "--out", "o", "--work", "w", "--vo-speed", "1.02"])
+    assert "require --vo-kokoro" in capsys.readouterr().err
+
+
+def test_cli_explicit_vo_speed_reaches_render_and_default_is_none(monkeypatch, tmp_path):
+    seen = {}
+    pack = _stub_build(monkeypatch, tmp_path, seen)
+    import tools.reel_kokoro_vo as vomod
+    got = []
+    real = vomod.render_voiceover
+
+    def spy(*a, **k):
+        got.append(k.get("speed", "missing"))
+        return real(*a, **k)
+
+    monkeypatch.setattr(vomod, "render_voiceover", spy)
+    monkeypatch.setattr(vomod, "load_kokoro_synth", lambda *a, **k: (ScriptedSynth(), {"model_dir": None, "model_sha256": None}))
+    base = ["--pack", str(pack), "--out", str(tmp_path / "o" / "r.mp4"), "--work", str(tmp_path / "o" / "w"), "--vo-kokoro"]
+    assert reel.main(base) == reel.EXIT_OK
+    assert reel.main(base + ["--vo-speed", "1.02"]) == reel.EXIT_OK
+    assert got == [None, 1.02]
+    stored = json.loads((tmp_path / "o" / "w" / "reel-result.json").read_text())
+    assert stored["vo_speed_mode"] == "uniform" and set(stored["vo_effective_speeds"].values()) == {1.02}
+
+
+# ---------------------------------------------------------------- invalid --vo-voice -> VO_UNAVAILABLE:VOICE
+
+class _FakeKokoro:
+    voices_available = ["am_michael", "af_bella"]
+    expose_get_voices = True
+
+    def __init__(self, model, voices):
+        pass
+
+    def get_voices(self):
+        if not self.expose_get_voices:
+            raise AttributeError("no list")
+        return list(self.voices_available)
+
+    def create(self, text, voice, speed, lang):
+        if voice not in self.voices_available:
+            raise ValueError(f"Voice {voice} not found in available voices")
+        return np.zeros(2400, dtype=np.float32), 24000
+
+
+def _fake_kokoro_module(monkeypatch, cls):
+    import types
+    mod = types.ModuleType("kokoro_onnx")
+    mod.Kokoro = cls
+    monkeypatch.setitem(sys.modules, "kokoro_onnx", mod)
+    monkeypatch.setitem(sys.modules, "numpy", np)
+
+
+def _model_dir(tmp_path):
+    models = tmp_path / "models"
+    models.mkdir()
+    (models / vo.MODEL_FILE).write_bytes(b"x")
+    (models / vo.VOICES_FILE).write_bytes(b"x")
+    return models
+
+
+@pytest.mark.parametrize("expose", [True, False])
+def test_invalid_voice_becomes_vo_unavailable_voice(tmp_path, monkeypatch, expose):
+    cls = type("K", (_FakeKokoro,), {"expose_get_voices": expose})
+    _fake_kokoro_module(monkeypatch, cls)
+    with pytest.raises(vo.VoUnavailable) as ei:
+        vo.render_voiceover(tmp_path / "vo.wav", durs=PROD_DURS, xfade=0.5, order=ORDER, chapters=CHAPTERS,
+                            titles=TITLES, model_dir=_model_dir(tmp_path), voice="am_michal")
+    assert str(ei.value) == "VO_UNAVAILABLE:VOICE:am_michal"
+
+
+def test_valid_voice_with_fake_kokoro_renders(tmp_path, monkeypatch):
+    _fake_kokoro_module(monkeypatch, _FakeKokoro)
+    meta = vo.render_voiceover(tmp_path / "vo.wav", durs=PROD_DURS, xfade=0.5, order=ORDER, chapters=CHAPTERS,
+                               titles=TITLES, model_dir=_model_dir(tmp_path), voice="af_bella")
+    assert meta["vo_voice"] == "af_bella" and (tmp_path / "vo.wav").is_file()
+
+
+def test_synthesis_error_unrelated_to_voice_is_not_labelled_voice(tmp_path, monkeypatch):
+    class Boom(_FakeKokoro):
+        def create(self, text, voice, speed, lang):
+            raise RuntimeError("onnx exploded")
+
+    _fake_kokoro_module(monkeypatch, Boom)
+    with pytest.raises(vo.VoUnavailable, match="VO_UNAVAILABLE:synthesis_failed:RuntimeError"):
+        vo.render_voiceover(tmp_path / "vo.wav", durs=PROD_DURS, xfade=0.5, order=ORDER, chapters=CHAPTERS,
+                            titles=TITLES, model_dir=_model_dir(tmp_path), voice="am_michael")
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_build_reel_invalid_voice_strict_fails_closed_not_strict_falls_back(monkeypatch, tmp_path, strict):
+    seen = {}
+    pack = _stub_build(monkeypatch, tmp_path, seen)
+    _fake_kokoro_module(monkeypatch, _FakeKokoro)
+    models = _model_dir(tmp_path)
+    kwargs = dict(vo_kokoro=True, vo_voice="no_such_voice", vo_model_dir=models, vo_strict=strict)
+    if strict:
+        with pytest.raises(reel.ReelError, match="VO_UNAVAILABLE:VOICE:no_such_voice"):
+            reel.build_reel(pack, tmp_path / "o" / "r.mp4", tmp_path / "o" / "w", **kwargs)
+        assert "audio_wav" not in seen
+        assert not (tmp_path / "o" / "r.mp4").exists()
+    else:
+        result = reel.build_reel(pack, tmp_path / "o" / "r.mp4", tmp_path / "o" / "w", **kwargs)
+        assert seen["audio_wav"] is None
+        assert result["vo_mode"] == "silent"
+        assert result["vo_fallback_reason"] == "VO_UNAVAILABLE:VOICE:no_such_voice"

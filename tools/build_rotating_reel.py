@@ -805,7 +805,7 @@ def build_reel(pack: Path, out: Path, work: Path, *,
                check_freeze: bool = True,
                vo_kokoro: bool = False,
                vo_voice: str = "am_michael",
-               vo_speed: float = 1.02,
+               vo_speed: float | None = None,
                vo_model_dir: Path | str | None = None,
                vo_script: Path | str | None = None,
                vo_strict: bool = True,
@@ -1020,7 +1020,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     vo = parser.add_argument_group("opt-in Kokoro-82M CPU voiceover (default: silent anullsrc)")
     vo.add_argument("--vo-kokoro", action="store_true", help="synthesize narration with Kokoro-82M on CPU and mux it")
     vo.add_argument("--vo-voice", default="am_michael", help="Kokoro preset voice id (default am_michael)")
-    vo.add_argument("--vo-speed", type=float, default=1.02, help="speech speed multiplier (default 1.02)")
+    vo.add_argument("--vo-speed", type=float, default=None,
+                    help="speech speed multiplier applied to every segment; omit for the v2 per-segment pacing "
+                         "(intro 1.08, beats 1.04, outro 1.05)")
     vo.add_argument("--vo-model-dir", default=None,
                     help="folder with kokoro-v1.0.onnx and voices-v1.0.bin (default: KOKORO_MODEL_DIR env, then local defaults)")
     vo.add_argument("--vo-script", default=None,
@@ -1044,7 +1046,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return EXIT_OK if report["ok"] else EXIT_FAILED
         if not (args.pack and args.out and args.work):
             parser.error("give --pack, --out and --work (or --check / --check-postable)")
-        vo_opts = (args.vo_voice != "am_michael" or args.vo_speed != 1.02 or args.vo_model_dir
+        vo_opts = (args.vo_voice != "am_michael" or args.vo_speed is not None or args.vo_model_dir
                    or args.vo_script or not args.vo_strict)
         if vo_opts and not args.vo_kokoro:
             parser.error("--vo-voice/--vo-speed/--vo-model-dir/--vo-script/--no-vo-strict require --vo-kokoro")

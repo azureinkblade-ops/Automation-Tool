@@ -37,8 +37,8 @@ BLOCK_END_PAD = 0.30
 BEAT2_MIN_AFTER_BEAT1 = 0.90
 DEFAULT_VOICE = "am_michael"
 DEFAULT_SPEED = 1.02
-# v2 prototype per-segment speeds (the signed-off pacing); used when --vo-speed is left at its default.
-# An explicit --vo-speed applies to every segment instead.
+# v2 prototype per-segment speeds (the signed-off pacing); used when --vo-speed is not given (None).
+# An explicit --vo-speed, even 1.02, applies to every segment instead.
 V2_SEGMENT_SPEEDS = {"intro": 1.08, "beat1": 1.04, "beat2": 1.04, "outro": 1.05}
 MODEL_FILE = "kokoro-v1.0.onnx"
 VOICES_FILE = "voices-v1.0.bin"
@@ -56,6 +56,14 @@ PRONUNCIATION_LEXICON: tuple[tuple[str, str], ...] = (
     (r"\bLiang\b", "Lee-ahng"),
     (r"\bKael\b", "Kale"),
 )
+# Reel-promo-only overrides, applied on top of the shared base lexicon ONLY by the rotating reel VO path
+# (apply_promo_lexicon). "sect" is canon vocabulary in Eternal Nexus, so this must never go into
+# PRONUNCIATION_LEXICON / apply_lexicon, which other tools (e.g. the comic builder) may reuse.
+# Whole-word and case-aware. Plural first so "sects" is not left as "clans" via the singular rule.
+PROMO_LEXICON_OVERRIDES: tuple[tuple[str, str], ...] = (
+    (r"\bsects\b", "clans"),
+    (r"\bsect\b", "clan"),
+)
 
 INTRO_TEXT = "Azure Inkblade. Four new chapters."
 OUTRO_TEXT = "Read the next chapter on Patreon and Royal Road. Link in bio."
@@ -70,11 +78,11 @@ NOVEL_BEATS: dict[str, tuple[str, str]] = {
     ),
     "HA": (
         "In a modern world of fading qi, Kai uncovers power hidden in plain sight.",
-        "As the system awakens, the old hidden sects start to notice.",
+        "As the system awakens, the old hidden clans start to notice.",
     ),
     "SF": (
         "Beyond the black-flame doors, Jarek forges his destiny in fire and ruin.",
-        "Step past the threshold. Only the tempered survive.",
+        "Past the threshold, just the tempered survive.",
     ),
 }
 
@@ -90,12 +98,29 @@ class VoUnavailable(VoError):
 
 
 def apply_lexicon(text: str) -> str:
+    """Shared base pronunciation lexicon. Leaves canon words such as "sect"/"sects" unchanged."""
     for pattern, repl in PRONUNCIATION_LEXICON:
         if pattern == r"\bqi\b":
             text = re.sub(pattern, lambda m: repl.capitalize() if m.group(0)[0].isupper() else repl,
                           text, flags=re.IGNORECASE)
         else:
             text = re.sub(pattern, repl, text)
+    return text
+
+
+def _match_case(source: str, repl: str) -> str:
+    if source.isupper() and len(source) > 1:
+        return repl.upper()
+    if source[:1].isupper():
+        return repl[:1].upper() + repl[1:]
+    return repl
+
+
+def apply_promo_lexicon(text: str) -> str:
+    """Rotating-reel VO lexicon: the shared base lexicon plus PROMO_LEXICON_OVERRIDES (sects->clans, sect->clan)."""
+    text = apply_lexicon(text)
+    for pattern, repl in PROMO_LEXICON_OVERRIDES:
+        text = re.sub(pattern, lambda m, repl=repl: _match_case(m.group(0), repl), text, flags=re.IGNORECASE)
     return text
 
 
@@ -306,8 +331,28 @@ def load_kokoro_synth(model_dir: Path | str | None, voice: str = DEFAULT_VOICE) 
     except Exception as exc:  # noqa: BLE001
         raise VoUnavailable(f"VO_UNAVAILABLE:model_load_failed:{type(exc).__name__}:{exc}") from exc
 
+    # Validate the voice up front when the model exposes its voice list, so a typo fails with a stable code.
+    # Only kokoro.get_voices() is trusted: Kokoro.voices is the raw npz archive, not a list of names.
+    available: list[str] = []
+    try:
+        getter = getattr(kokoro, "get_voices", None)
+        if callable(getter):
+            available = [str(v) for v in getter()]
+    except Exception:  # noqa: BLE001 - unknown voice list: fall back to catching create() errors
+        available = []
+    if available and voice not in available:
+        raise VoUnavailable(f"VO_UNAVAILABLE:VOICE:{voice}")
+
     def synth(text: str, speed: float):
-        samples, sr = kokoro.create(text, voice=voice, speed=speed, lang="en-us")
+        try:
+            samples, sr = kokoro.create(text, voice=voice, speed=speed, lang="en-us")
+        except VoError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - e.g. unknown voice raises AssertionError inside kokoro_onnx
+            msg = f"{type(exc).__name__}: {exc}".lower()
+            if (available and voice not in available) or "voice" in msg:
+                raise VoUnavailable(f"VO_UNAVAILABLE:VOICE:{voice}") from exc
+            raise VoUnavailable(f"VO_UNAVAILABLE:synthesis_failed:{type(exc).__name__}:{exc}") from exc
         if int(sr) != VO_SAMPLE_RATE:
             raise VoError(f"VO_SAMPLE_RATE:{sr}")
         return samples
@@ -317,7 +362,7 @@ def load_kokoro_synth(model_dir: Path | str | None, voice: str = DEFAULT_VOICE) 
 
 def render_voiceover(wav_path: Path, *, durs: Sequence[float], xfade: float, order: Sequence[str],
                      chapters: Mapping[str, Any], titles: Mapping[str, str], brand: str = "Azure Inkblade",
-                     voice: str = DEFAULT_VOICE, speed: float = DEFAULT_SPEED, model_dir: Path | str | None = None,
+                     voice: str = DEFAULT_VOICE, speed: float | None = None, model_dir: Path | str | None = None,
                      script: Path | None = None, strict: bool = True, synth: Synth | None = None) -> dict[str, Any]:
     """Synthesize + place the VO track and write `wav_path`. Returns VO metadata for reel-result.json."""
     t0 = time.perf_counter()
@@ -328,8 +373,9 @@ def render_voiceover(wav_path: Path, *, durs: Sequence[float], xfade: float, ord
         synth, model_meta = load_kokoro_synth(model_dir, voice)
     samples: dict[str, Any] = {}
     for seg in segments:
-        seg["spoken"] = apply_lexicon(seg["text"])
-        seg_speed = V2_SEGMENT_SPEEDS.get(seg["kind"], speed) if abs(float(speed) - DEFAULT_SPEED) < 1e-9 else speed
+        seg["spoken"] = apply_promo_lexicon(seg["text"])
+        # speed=None -> v2 per-segment pacing; any explicit speed (including 1.02) is uniform.
+        seg_speed = float(V2_SEGMENT_SPEEDS.get(seg["kind"], DEFAULT_SPEED)) if speed is None else float(speed)
         seg["speed"] = seg_speed
         data = synth(seg["spoken"], seg_speed)
         samples[seg["label"]] = data
@@ -347,6 +393,8 @@ def render_voiceover(wav_path: Path, *, durs: Sequence[float], xfade: float, ord
         "vo_enabled": True,
         "vo_voice": voice,
         "vo_speed": speed,
+        "vo_speed_mode": "per_segment_v2" if speed is None else "uniform",
+        "vo_effective_speeds": {p["label"]: p.get("speed") for p in placed},
         "vo_strict": bool(strict),
         "vo_wav": str(wav_path),
         "vo_script": str(script) if script else None,
