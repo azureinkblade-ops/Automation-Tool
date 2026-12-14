@@ -348,9 +348,10 @@ def load_kokoro_synth(model_dir: Path | str | None, voice: str = DEFAULT_VOICE) 
             samples, sr = kokoro.create(text, voice=voice, speed=speed, lang="en-us")
         except VoError:
             raise
-        except Exception as exc:  # noqa: BLE001 - e.g. unknown voice raises AssertionError inside kokoro_onnx
-            msg = f"{type(exc).__name__}: {exc}".lower()
-            if (available and voice not in available) or "voice" in msg:
+        except Exception as exc:  # noqa: BLE001 - unknown voice: kokoro_onnx raises ValueError("Voice <id> not found ...")
+            # Label VOICE only when a lookup-style error (KeyError/ValueError) names the requested voice id.
+            # Any other failure, even one whose message mentions "voice", is a synthesis failure.
+            if isinstance(exc, (KeyError, ValueError)) and voice and voice in str(exc):
                 raise VoUnavailable(f"VO_UNAVAILABLE:VOICE:{voice}") from exc
             raise VoUnavailable(f"VO_UNAVAILABLE:synthesis_failed:{type(exc).__name__}:{exc}") from exc
         if int(sr) != VO_SAMPLE_RATE:

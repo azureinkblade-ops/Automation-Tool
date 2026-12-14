@@ -583,6 +583,55 @@ def test_synthesis_error_unrelated_to_voice_is_not_labelled_voice(tmp_path, monk
                             titles=TITLES, model_dir=_model_dir(tmp_path), voice="am_michael")
 
 
+def test_synthesis_runtime_error_mentioning_voice_is_synthesis_failed(tmp_path, monkeypatch):
+    class Boom(_FakeKokoro):
+        def create(self, text, voice, speed, lang):
+            raise RuntimeError("voice encoder OOM")
+
+    _fake_kokoro_module(monkeypatch, Boom)
+    with pytest.raises(vo.VoUnavailable) as ei:
+        vo.render_voiceover(tmp_path / "vo.wav", durs=PROD_DURS, xfade=0.5, order=ORDER, chapters=CHAPTERS,
+                            titles=TITLES, model_dir=_model_dir(tmp_path), voice="am_michael")
+    assert str(ei.value).startswith("VO_UNAVAILABLE:synthesis_failed:RuntimeError")
+    assert "VOICE" not in str(ei.value)
+
+
+def test_value_error_mentioning_voice_but_not_voice_id_is_synthesis_failed(tmp_path, monkeypatch):
+    class Boom(_FakeKokoro):
+        def create(self, text, voice, speed, lang):
+            raise ValueError("voice style tensor has wrong shape")
+
+    _fake_kokoro_module(monkeypatch, Boom)
+    with pytest.raises(vo.VoUnavailable, match="VO_UNAVAILABLE:synthesis_failed:ValueError"):
+        vo.render_voiceover(tmp_path / "vo.wav", durs=PROD_DURS, xfade=0.5, order=ORDER, chapters=CHAPTERS,
+                            titles=TITLES, model_dir=_model_dir(tmp_path), voice="am_michael")
+
+
+def test_key_error_naming_requested_voice_is_labelled_voice(tmp_path, monkeypatch):
+    class Missing(_FakeKokoro):
+        expose_get_voices = False
+
+        def create(self, text, voice, speed, lang):
+            raise KeyError("am_typo")
+
+    _fake_kokoro_module(monkeypatch, Missing)
+    with pytest.raises(vo.VoUnavailable) as ei:
+        vo.render_voiceover(tmp_path / "vo.wav", durs=PROD_DURS, xfade=0.5, order=ORDER, chapters=CHAPTERS,
+                            titles=TITLES, model_dir=_model_dir(tmp_path), voice="am_typo")
+    assert str(ei.value) == "VO_UNAVAILABLE:VOICE:am_typo"
+
+
+def test_key_error_not_naming_requested_voice_is_synthesis_failed(tmp_path, monkeypatch):
+    class Missing(_FakeKokoro):
+        def create(self, text, voice, speed, lang):
+            raise KeyError("input_ids")
+
+    _fake_kokoro_module(monkeypatch, Missing)
+    with pytest.raises(vo.VoUnavailable, match="VO_UNAVAILABLE:synthesis_failed:KeyError"):
+        vo.render_voiceover(tmp_path / "vo.wav", durs=PROD_DURS, xfade=0.5, order=ORDER, chapters=CHAPTERS,
+                            titles=TITLES, model_dir=_model_dir(tmp_path), voice="am_michael")
+
+
 @pytest.mark.parametrize("strict", [True, False])
 def test_build_reel_invalid_voice_strict_fails_closed_not_strict_falls_back(monkeypatch, tmp_path, strict):
     seen = {}
