@@ -188,7 +188,7 @@
         "Kael Veyra"
       ],
       "action": "Kael stands ready amid the Shadow Constructs.",
-      "narration": "Ten Shadow Constructs. One flickering dagger. No armor, no skills, only what he knew.",
+      "narration": "Ten Shadow Constructs and one flickering dagger. No armor, no skills, only what he knew.",
       "dialogue": [],
       "hero": true,
       "setting": "A pitch-black forge chamber. Kael Veyra holds a crude flickering shadow-forged dagger, surrounded by many humanoid Shadow Constructs made of coiling living smoke, with one taller construct with a jagged blade for an arm. Sparks of shadow drift into the dagger's hilt. Palette: pure black, ember-orange dagger flame, grey smoke.",
@@ -240,11 +240,11 @@
       "dialogue": [
         {
           "speaker": "ArenValis (whisper)",
-          "line": "Did not think you would crawl back. Let us see how long you last this time."
+          "line": "Let's see how long you last this time."
         },
         {
           "speaker": "Kael Veyra",
-          "line": "Round two. Let us make it count."
+          "line": "Round two."
         }
       ],
       "hero": false,
@@ -275,5 +275,55 @@
     "duration_s": 5,
     "line": "Read the next chapter on Patreon and Royal Road. Link in bio."
   },
-  "total_s": 138
+  "total_s": 138,
+  "pronunciation": [
+    {
+      "word": "Kael",
+      "say": "Kale"
+    },
+    {
+      "word": "Veyra",
+      "say": "VAY-rah"
+    },
+    {
+      "word": "qi",
+      "say": "chee"
+    },
+    {
+      "word": "Aren Valis",
+      "say": "AH-ren VAL-iss"
+    },
+    {
+      "word": "ArenValis",
+      "say": "AH-ren VAL-iss"
+    },
+    {
+      "word": "Nexus",
+      "say": "NEK-sus"
+    },
+    {
+      "word": "NexusPod",
+      "say": "NEK-sus-pod"
+    },
+    {
+      "word": "Eternal Nexus",
+      "say": "ee-TUR-nal NEK-sus"
+    },
+    {
+      "word": "Nightshade",
+      "say": "NITE-shade"
+    },
+    {
+      "word": "Shadowforger",
+      "say": "SHAD-oh-for-jer"
+    },
+    {
+      "word": "Umbral",
+      "say": "UM-bral"
+    },
+    {
+      "word": "Celestial",
+      "say": "seh-LES-chul"
+    }
+  ]
 }

@@ -31,9 +31,16 @@ def load_real() -> dict:
 
 
 def fixed_real() -> dict:
-    """Writer's script with the one schema error (panel 11 has three narration sentences) merged to two."""
+    """Writer's current script (panel 11 narration merged to two sentences); kept as a no-op for older tests."""
     data = load_real()
     data["panels"][10]["narration"] = "Ten Shadow Constructs and one flickering dagger. No armor, no skills, only what he knew."
+    return data
+
+
+def unfixed_real() -> dict:
+    """Writer's script as it was before the panel 11 fix (three narration sentences there)."""
+    data = load_real()
+    data["panels"][10]["narration"] = "Ten Shadow Constructs. One flickering dagger. No armor, no skills, only what he knew."
     return data
 
 
@@ -106,35 +113,52 @@ def codes(report):
 
 # ---------------------------------------------------------------- validate + plan on Writer's real script
 
-def test_real_script_validate_reports_only_panel11_sentence_error():
-    report = ces.validate_script(load_real(), ces.merge_config(None), script_pronunciation=ces.normalize_pronunciation(
-        json.loads(PRON.read_text())["pronunciation"]))
+def test_real_script_validates_with_its_own_pronunciation():
+    report = ces.validate_script(load_real(), ces.merge_config(None))
     assert report["panel_count"] == 15
+    assert report["ok"], report["errors"]
+    warn = {w["code"] for w in report["warnings"]}
+    assert "PANEL_VO_LONG" not in warn                  # panel 14 trimmed to two short lines
+    assert "PRONUNCIATION_MISSING" not in warn          # the script carries its own list
+
+
+def test_unfixed_panel11_reports_only_sentence_error():
+    report = ces.validate_script(unfixed_real(), ces.merge_config(None))
     assert codes(report) == [("NARRATION_SENTENCES", 11)]
     warn = {w["code"] for w in report["warnings"]}
-    assert "SPEAKER_LABEL" in warn and "PANEL_VO_LONG" in warn
-    assert "PRONUNCIATION_MISSING" not in warn
+    assert "SPEAKER_LABEL" in warn
 
 
 def test_real_script_without_pronunciation_warns():
-    report = ces.validate_script(load_real(), ces.merge_config(None))
+    data = load_real()
+    data.pop("pronunciation", None)
+    report = ces.validate_script(data, ces.merge_config(None))
     assert any(w["code"] == "PRONUNCIATION_MISSING" for w in report["warnings"])
 
 
-def test_real_script_validate_stage_fails_closed(tmp_path):
-    rc = bce.main(["--script", str(REAL_SCRIPT), "--work", str(tmp_path / "w"), "--stage", "validate", "--pronunciation", str(PRON)])
+def test_real_script_validate_stage_passes(tmp_path):
+    rc = bce.main(["--script", str(REAL_SCRIPT), "--work", str(tmp_path / "w"), "--stage", "validate"])
+    assert rc == 0
+    manifest = json.loads((tmp_path / "w" / "manifests" / "validate.json").read_text())
+    assert manifest["status"] != "failed"
+    assert (tmp_path / "w" / "validate" / "report.json").is_file()
+
+
+def test_unfixed_panel11_validate_stage_fails_closed(tmp_path):
+    script = write_script(tmp_path, unfixed_real())
+    rc = bce.main(["--script", str(script), "--work", str(tmp_path / "w"), "--stage", "validate"])
     assert rc == bce.EXIT_INVALID
     manifest = json.loads((tmp_path / "w" / "manifests" / "validate.json").read_text())
     assert manifest["status"] == "failed" and "NARRATION_SENTENCES[11]" in manifest["error"]
     assert (tmp_path / "w" / "validate" / "report.json").is_file()
 
 
-def test_real_script_plan_dry_run_is_advisory_and_writes_nothing(tmp_path, capsys):
+def test_real_script_plan_dry_run_writes_nothing(tmp_path, capsys):
     work = tmp_path / "w"
-    rc = bce.main(["--script", str(REAL_SCRIPT), "--work", str(work), "--stage", "plan", "--dry-run", "--pronunciation", str(PRON)])
+    rc = bce.main(["--script", str(REAL_SCRIPT), "--work", str(work), "--stage", "plan", "--dry-run"])
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["dry_run"] and out["advisory_plan"] and not out["validation"]["ok"]
+    assert out["dry_run"] and not out["advisory_plan"] and out["validation"]["ok"]
     assert out["totals"]["panels"] == 15 and out["totals"]["hero_panels"] == [8, 11, 13]
     assert out["totals"]["scenery_panels"] == [1, 5]
     assert not work.exists()
@@ -273,6 +297,27 @@ def test_pronunciation_inputs_validated():
     assert ces.normalize_pronunciation([{"written": "Kael", "say": "Kale"}]) == [("Kael", "Kale")]
     with pytest.raises(ces.ComicError):
         ces.normalize_pronunciation([{"written": "Kael"}])
+
+
+def test_pronunciation_word_is_alias_for_written():
+    assert ces.normalize_pronunciation([{"word": "Kael", "say": "Kale"}, {"word": "Veyra", "say": "VAY-rah"}]) == [
+        ("Kael", "Kale"), ("Veyra", "VAY-rah")]
+    assert ces.normalize_pronunciation([{"word": "Kael", "written": "Kael", "say": "Kale"}]) == [("Kael", "Kale")]
+    # Writer's current live script (written/say), straight from the refreshed fixture.
+    entries = ces.normalize_pronunciation(load_real()["pronunciation"])
+    assert len(entries) == 12 and ("Eternal Nexus", "ee-TUR-nal NEK-sus") in entries and ("Kael", "Kale") in entries
+
+
+@pytest.mark.parametrize("bad", [
+    {"word": "Kael", "written": "Kayl", "say": "Kale"},   # conflicting keys
+    {"word": "", "say": "Kale"},
+    {"word": "Kael"},                                    # no spoken form
+    {"say": "Kale"},                                     # no written form
+])
+def test_pronunciation_word_alias_invalid_entries(bad):
+    with pytest.raises(ces.ComicError) as exc:
+        ces.normalize_pronunciation([bad])
+    assert exc.value.code == "PRONUNCIATION_INVALID"
 
 
 # ---------------------------------------------------------------- duration math

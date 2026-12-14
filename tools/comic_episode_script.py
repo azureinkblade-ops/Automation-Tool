@@ -152,7 +152,11 @@ def comic_base_lexicon() -> tuple[tuple[str, str], ...]:
 
 
 def normalize_pronunciation(raw: Any) -> list[tuple[str, str]]:
-    """Accept {"written": "say"} or [{"written": .., "say": ..}] -> [(written, say)]."""
+    """Accept {"written": "say"} or [{"written": .., "say": ..}] -> [(written, say)].
+
+    List entries may use "word" as an alias for "written" (Writer's script shape). If an entry has both
+    "written" and "word" and they differ, it is PRONUNCIATION_INVALID.
+    """
     items: list[tuple[str, str]] = []
     if raw in (None, {}, []):
         return items
@@ -161,9 +165,14 @@ def normalize_pronunciation(raw: Any) -> list[tuple[str, str]]:
     elif isinstance(raw, Sequence) and not isinstance(raw, str):
         pairs = []
         for entry in raw:
-            if not isinstance(entry, Mapping) or not entry.get("written") or "say" not in entry:
+            if not isinstance(entry, Mapping) or "say" not in entry:
                 raise ComicError("PRONUNCIATION_INVALID", f"entry={entry!r}")
-            pairs.append((entry["written"], entry["say"]))
+            if "written" in entry and "word" in entry and entry["written"] != entry["word"]:
+                raise ComicError("PRONUNCIATION_INVALID", f"written/word conflict: entry={entry!r}")
+            written = entry["written"] if "written" in entry else entry.get("word")
+            if not written:
+                raise ComicError("PRONUNCIATION_INVALID", f"entry={entry!r}")
+            pairs.append((written, entry["say"]))
     else:
         raise ComicError("PRONUNCIATION_INVALID", type(raw).__name__)
     for written, say in pairs:
