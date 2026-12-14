@@ -1,0 +1,279 @@
+{
+  "title_card": {
+    "duration_s": 3,
+    "line": "Eternal Nexus. Patch 12.0.",
+    "vo": "Eternal Nexus. Patch twelve point zero."
+  },
+  "panels": [
+    {
+      "panel": 1,
+      "shot": "Wide establishing, slightly low angle",
+      "characters": [],
+      "action": "Dawn over the city; the pod boots for the Patch 12.0 launch.",
+      "narration": "Ten years of grinding in Eternal Nexus, wiped away by a single patch. Everyone starts from zero.",
+      "dialogue": [],
+      "hero": false,
+      "setting": "A cramped one-room apartment at dawn. An obsidian NexusPod with engraved glyphs glowing faint blue sits at center. A translucent holo screen floats above it. Cool blue pod light against warm pale window light, a distant city skyline with mag rail through the single window. Palette: obsidian black, electric blue, dawn amber. No text in the image.",
+      "motion": "Slow push-in toward the pod; blue glyphs pulse softly.",
+      "duration_s": 8,
+      "start_s": 3,
+      "vo_words": 17
+    },
+    {
+      "panel": 2,
+      "shot": "Close-up, eye level, three-quarter profile",
+      "characters": [
+        "Kael Veyra"
+      ],
+      "action": "Kael studies the patch notes, calm and determined.",
+      "narration": "Kael Veyra was once the number one player on his server. Then his own sect leader took his Heavenly Core.",
+      "dialogue": [],
+      "hero": false,
+      "setting": "Kael Veyra, lean face, dark hair tied back, sharp unfading eyes, lit from the side by the blue holo screen. His faint reflection shimmers in the curved obsidian glass of the pod. Dim apartment, deep shadows, cold blue key light. Palette: blue, black, skin warm accents.",
+      "motion": "Holo light flickers gently across his face; subtle slow push-in.",
+      "duration_s": 9,
+      "start_s": 11,
+      "vo_words": 20
+    },
+    {
+      "panel": 3,
+      "shot": "Medium, low angle (flashback look: desaturated with gold highlights)",
+      "characters": [
+        "Aren Valis"
+      ],
+      "action": "Aren Valis smiles over the stolen Core.",
+      "narration": "A year ago, a duel. A smile like a viper's, and a lifetime of cultivation torn away.",
+      "dialogue": [],
+      "hero": false,
+      "setting": "Flashback inside the floating arena of the Celestial Trial, high above clouds. Aren Valis, a tall figure in a cloak with arrogant dancer-like shoulders, smiles like a viper and holds a glowing golden Core in his open palm. Golden qi sparks drift. Palette: desaturated storm grey with intense gold glow.",
+      "motion": "Golden qi sparks drift upward; his cloak edge stirs slightly.",
+      "duration_s": 8,
+      "start_s": 20,
+      "vo_words": 17
+    },
+    {
+      "panel": 4,
+      "shot": "Medium close-up, inside the pod, slightly high angle",
+      "characters": [
+        "Kael Veyra"
+      ],
+      "action": "Kael confirms a dangerous spawn point and the pod seals.",
+      "narration": "",
+      "dialogue": [
+        {
+          "speaker": "NexusPod AI",
+          "line": "Warning. Survival expectancy for new avatars in this region is under six minutes."
+        },
+        {
+          "speaker": "Kael Veyra",
+          "line": "Let's see how long I last."
+        }
+      ],
+      "hero": false,
+      "setting": "Kael lies back in the pod, cool gel molding to his body, sensor pads on his temples and wrists, hatch closed above him. Blue glyph light washes over his determined face, thin smile. Palette: deep blue, black, soft cyan highlights.",
+      "motion": "Blue glyph light pulses slowly across his face and the gel.",
+      "duration_s": 9,
+      "start_s": 28,
+      "vo_words": 19
+    },
+    {
+      "panel": 5,
+      "shot": "Wide, centered, symmetrical",
+      "characters": [],
+      "action": "One golden login line bends the wrong way.",
+      "narration": "In the login void, one golden line bent the wrong way, as if something beyond the game had noticed him.",
+      "dialogue": [],
+      "hero": false,
+      "setting": "The Nexus login void: infinite starfield, swirling lines of golden qi tracing the outline of an unseen body. One golden line curves the wrong way, bending outward toward the viewer as if something beyond the void is watching. Palette: midnight indigo, gold lines, white stars. No text in the image.",
+      "motion": "Golden qi lines swirl slowly; the single wrong-bending line drifts outward.",
+      "duration_s": 9,
+      "start_s": 37,
+      "vo_words": 20
+    },
+    {
+      "panel": 6,
+      "shot": "Wide establishing, Kael small in frame from behind",
+      "characters": [
+        "Kael Veyra"
+      ],
+      "action": "Kael arrives at the edge of the forest.",
+      "narration": "He spawned in Nightfall Hollow, where level one players go to die.",
+      "dialogue": [],
+      "hero": false,
+      "setting": "Nightfall Hollow in the Twilight Vale: a black forest of ancient warped trees twisting away from an unseen presence, mist curling between roots, thin moonlight through branches. Kael Veyra stands at the forest edge seen from behind, holding a nicked bronze shortsword. Palette: black-teal, silver moonlight, faint spirit-energy shimmer.",
+      "motion": "Mist drifts slowly between the roots; moonlight shifts.",
+      "duration_s": 8,
+      "start_s": 46,
+      "vo_words": 12
+    },
+    {
+      "panel": 7,
+      "shot": "Extreme close-up on eyes, centered",
+      "characters": [
+        "Nightshade Beast"
+      ],
+      "action": "The Nightshade Beast steps out of the mist.",
+      "narration": "",
+      "dialogue": [
+        {
+          "speaker": "Kael Veyra",
+          "line": "Guess Patch 12.0 didn't nerf you after all."
+        }
+      ],
+      "hero": false,
+      "setting": "Two crimson points of light glowing in thick dark mist. Black fur rippling like liquid shadow, white fangs catching moonlight, the outline of the Nightshade Beast emerging from the trees. Palette: pitch black, crimson eyes, cold moon-white fangs.",
+      "motion": "Mist swirls across the frame; fur ripples faintly; slow push-in.",
+      "duration_s": 8,
+      "start_s": 54,
+      "vo_words": 8
+    },
+    {
+      "panel": 8,
+      "shot": "Medium wide, dynamic low angle, side view",
+      "characters": [
+        "Kael Veyra",
+        "Nightshade Beast"
+      ],
+      "action": "Kael faces the Beast's lunge; he knows its pattern.",
+      "narration": "Level five against level one, but Kael knew its pattern like a dance: three lunges, a feint, a shoulder bash.",
+      "dialogue": [],
+      "hero": true,
+      "setting": "Moonlit clearing among twisted roots. Kael Veyra in a low stance with a battered bronze shortsword, weight coiled, facing the Nightshade Beast mid-lunge with claws spread. Mist swirling around both, jagged roots like teeth at the edges. Palette: black-teal, silver moonlight, red eye glow.",
+      "motion": "Mist swirls fast around the pair; fur and Kael's hair ripple; slow push-in. No pose changes.",
+      "duration_s": 9,
+      "start_s": 62,
+      "vo_words": 20
+    },
+    {
+      "panel": 9,
+      "shot": "Close-up on hands, shallow depth of field",
+      "characters": [
+        "Kael Veyra"
+      ],
+      "action": "Kael inspects the rare drop.",
+      "narration": "To most players, the shard was vendor trash. To Kael, it was the key.",
+      "dialogue": [],
+      "hero": false,
+      "setting": "Kael Veyra crouched in the clearing, face half-lit, holding a small shard of pulsing smoky-black crystal (Umbral Qi Fragment) in his open palm. Wisps of dissolving shadow smoke rise behind him where the creature fell. Palette: black, violet-grey smoke, a faint purple glow on his face.",
+      "motion": "Shadow smoke wisps rise and drift; the shard pulses faintly.",
+      "duration_s": 8,
+      "start_s": 71,
+      "vo_words": 14
+    },
+    {
+      "panel": 10,
+      "shot": "Wide, slight high angle, anvil in foreground",
+      "characters": [
+        "Kael Veyra"
+      ],
+      "action": "Kael approaches the hidden Shadow Anvil.",
+      "narration": "Hidden in the glade was one of the oldest objects in the game.",
+      "dialogue": [
+        {
+          "speaker": "Shadow Anvil",
+          "line": "Prove you can master the dark without being consumed by it."
+        }
+      ],
+      "hero": false,
+      "setting": "A glade where the mist has thickened and gone silent. A dark, ancient Shadow Anvil sits in the far corner, black qi tendrils faintly curling from it. Kael Veyra, small, walks toward it seen from behind. Palette: charcoal, deep violet, thin silver mist.",
+      "motion": "Black qi tendrils curl slowly off the anvil; mist thickens.",
+      "duration_s": 10.5,
+      "start_s": 79,
+      "vo_words": 24
+    },
+    {
+      "panel": 11,
+      "shot": "Medium wide, centered, dramatic low angle",
+      "characters": [
+        "Kael Veyra"
+      ],
+      "action": "Kael stands ready amid the Shadow Constructs.",
+      "narration": "Ten Shadow Constructs. One flickering dagger. No armor, no skills, only what he knew.",
+      "dialogue": [],
+      "hero": true,
+      "setting": "A pitch-black forge chamber. Kael Veyra holds a crude flickering shadow-forged dagger, surrounded by many humanoid Shadow Constructs made of coiling living smoke, with one taller construct with a jagged blade for an arm. Sparks of shadow drift into the dagger's hilt. Palette: pure black, ember-orange dagger flame, grey smoke.",
+      "motion": "Smoke constructs coil and shimmer; dagger flame flickers; slow push-in. No pose changes.",
+      "duration_s": 8,
+      "start_s": 89.5,
+      "vo_words": 14
+    },
+    {
+      "panel": 12,
+      "shot": "Medium, eye level, Kael centered",
+      "characters": [
+        "Kael Veyra"
+      ],
+      "action": "Kael has passed the trial and holds the new dagger.",
+      "narration": "Trial complete. Kael had claimed the Legacy Class Shadowforger, a path almost no one remembered.",
+      "dialogue": [],
+      "hero": false,
+      "setting": "Back in the misty clearing. The Shadow Anvil glows dimly behind Kael Veyra. His new dagger burns with a steady glow in his hand and a faint satisfied smirk crosses his face. Palette: black-teal, soft dagger glow, silver mist.",
+      "motion": "Dagger glow pulses steadily; mist drifts past the anvil.",
+      "duration_s": 8,
+      "start_s": 97.5,
+      "vo_words": 15
+    },
+    {
+      "panel": 13,
+      "shot": "Medium wide, slight low angle, sky ghosting above",
+      "characters": [
+        "Kael Veyra"
+      ],
+      "action": "A second line ghosts beneath the world announcement.",
+      "narration": "The world announced his name. But beneath it, for half a breath, a second line ghosted through: Unclassified resonance detected.",
+      "dialogue": [],
+      "hero": true,
+      "setting": "Kael Veyra looks up in the clearing. Above him floats a large translucent pane of pale gold light as a world announcement (no readable text); beneath it a second fainter pane ghosts in and out, colder blue, wrong and flickering. Palette: black forest, gold announcement glow, cold blue ghost glow.",
+      "motion": "The lower ghost pane flickers on and off; slow push-in. No pose changes.",
+      "duration_s": 9,
+      "start_s": 105.5,
+      "vo_words": 20
+    },
+    {
+      "panel": 14,
+      "shot": "Close-up, Kael lit from below",
+      "characters": [
+        "Kael Veyra"
+      ],
+      "action": "Whispers flood in; one is from the man who betrayed him.",
+      "narration": "",
+      "dialogue": [
+        {
+          "speaker": "ArenValis (whisper)",
+          "line": "Did not think you would crawl back. Let us see how long you last this time."
+        },
+        {
+          "speaker": "Kael Veyra",
+          "line": "Round two. Let us make it count."
+        }
+      ],
+      "hero": false,
+      "setting": "Kael Veyra's face lit from below by floating whisper message panes in cold light (no readable text); dark forest bokeh behind. Expression: guarded, cold smirk. Palette: black, cold cyan-white light, faint red accent.",
+      "motion": "Message panes drift and flicker; slow push-in.",
+      "duration_s": 10.5,
+      "start_s": 114.5,
+      "vo_words": 23
+    },
+    {
+      "panel": 15,
+      "shot": "Wide, from behind, Kael small, deep perspective",
+      "characters": [
+        "Kael Veyra"
+      ],
+      "action": "The mist swallows him.",
+      "narration": "The path ahead was dangerous. But the first step was his.",
+      "dialogue": [],
+      "hero": false,
+      "setting": "Kael Veyra walks away, seen from behind, a small figure heading down a path into the deeper black forest. The mist closes around the path ahead, moonlight fading, the Shadow Anvil glimmering far back. Palette: black-teal, silver mist, a single warm glow of the dagger at his belt.",
+      "motion": "Mist rolls in and thickens ahead of him. No pose changes.",
+      "duration_s": 8,
+      "start_s": 125,
+      "vo_words": 11
+    }
+  ],
+  "cta_card": {
+    "duration_s": 5,
+    "line": "Read the next chapter on Patreon and Royal Road. Link in bio."
+  },
+  "total_s": 138
+}
